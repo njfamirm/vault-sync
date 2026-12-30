@@ -13,7 +13,7 @@
 //! * Every token is alphanumeric-only inside double quotes, so user input can
 //!   never inject FTS5 operators. Returns `None` when nothing is searchable.
 
-use crate::core::text::normalize_persian;
+use crate::text::normalize_persian;
 
 const MAX_EXHAUSTIVE_TERMS: usize = 5;
 

@@ -1287,6 +1287,28 @@ dependencies = [
  "unicode-normalization",
  "ureq",
  "uuid",
+ "vault-sync-core",
+]
+
+[[package]]
+name = "vault-sync-core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "serde",
+ "tempfile",
+ "thiserror",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "vault-sync-wasm"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "vault-sync-core",
+ "wasm-bindgen",
 ]
 
 [[package]]

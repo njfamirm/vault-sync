@@ -1,0 +1,20 @@
+{
+  "name": "vault-sync-obsidian-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Obsidian plugin for vault-sync — thin UI/Obsidian shell over the Rust/WASM core",
+  "type": "module",
+  "scripts": {
+    "build:wasm": "bun scripts/build-wasm.ts",
+    "build:js": "bun scripts/bundle.ts",
+    "build": "bun run build:wasm && bun run build:js",
+    "typecheck": "bun run build:wasm && bun x tsc --noEmit",
+    "test": "bun run build:wasm && bun test"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "esbuild": "^0.28.2",
+    "obsidian": "^1.11.4",
+    "typescript": "^5.9.3"
+  }
+}

@@ -14,7 +14,17 @@ MVP phase 1 is implemented, verified locally (`fmt`, `clippy -D warnings`, `test
 - Tests: core unit (reconcile modes/conflicts/path/time/links/search/Persian normalization), API integration (incl. Persian FTS + legacy raw-index reindex migration), CLI e2e (two-device conflict/trash/history/restore, symlink + reserved ignores, offline outbox, push/pull modes, crash replay idempotency, crash cut points between file apply and state save, tenant isolation, revocation), MCP stdio e2e, counting-server HEAD/PUT blob dedupe test (`tests/blob_upload.rs`).
 - Review hardening (this branch): verified HEAD-before-PUT was already implemented and added request-counting tests + docs; moved vault-file atomic temp staging from target folders into `.vault-sync/tmp/` (fixes crash leftover being scanned/synced) with cut-point crash tests; added Persian FTS normalization + forward-only `user_version=2` reindex (ADR-0002, ADR-0003).
 
-## Deployment status (branch `feat/docker-http-mcp-deploy`)
+## Obsidian plugin / WASM workstream (`feat/obsidian-plugin-wasm`, PR pending, not merged)
+
+- Extracted pure core to `crates/vault-sync-core` (root re-exports as `vault_sync::core`), added `crates/vault-sync-wasm` (wasm-bindgen facade) and `plugin/` (Obsidian TS thin shell + embedded WASM `main.js`, `manifest.json`, `styles.css`, `plugin/README.md`, ADR-0005).
+- Core additions: frontmatter parse/set (explicit subset), markdown link parser/resolver, wikilink+markdown rewriter, serializable reconcile plans, shared `apply_op_success`.
+- Plugin MVP: settings tab/status bar, sync/push/pull commands, vault-event debounce watcher, offline outbox, conflict copies, `.trash` moves, atomic writes under `.vault-sync/tmp`, plugin data dir/workspace files excluded, HEAD-before-PUT, no remote code/telemetry; desktop+mobile (`isDesktopOnly: false`).
+- Server: CORS middleware (preflight 204 + `*` origin, Bearer-only auth) + API tests. **Not live on `https://obsidian.njfamirm.ir` until this PR merges and the deploy workflow runs**; the live server currently lacks CORS, so real Obsidian WebViews need that redeploy.
+- Tests: `cargo test --workspace` (45 core + 3 wasm-native + root suites incl. 14 API/CORS), plugin `bun test` 16 tests (WASM wrapper, links/frontmatter, mock vault+hub sync/conflict/offline/crash cut points, real local server smoke using a fake token), `bun run typecheck`, `bun run build` (embedded WASM ~421 KB → main.js ~602 KB).
+- Plugin MVP limits: full hash scan per sync (no mtime cache), rename = delete+create (no rename op; rewriter exported but not wired), no history/conflict UI, no realtime push, no background timer beyond startup/events.
+- CI: `check` job now installs wasm target/wasm-pack + Bun and runs plugin typecheck/tests/build; Rust clippy/test are workspace-wide. Dockerfile copies `crates/`.
+
+## Deployment status (branch `feat/docker-http-mcp-deploy`, merged)
 
 - HTTP MCP: `POST /mcp` (stateless Streamable HTTP, Bearer device/bootstrap token; `VaultBackend` shared with stdio) + e2e tests (`tests/mcp_http.rs`), ADR-0004.
 - Docker: multi-stage `Dockerfile` (debian slim runtime, uid 1001, `vault-sync healthcheck`), `compose.yml` (image `ghcr.io/njfamirm/vault-sync:${VAULT_SYNC_IMAGE_TAG:-latest}`, container `vault-sync`, `init`, read-only, cap_drop, tmpfs, limits, journald, volume `vault_data:/data`, external `proxy` aliases `vault-sync.internal`/`vault-sync`, port 3102, no published ports).
@@ -49,7 +59,7 @@ MVP phase 1 is implemented, verified locally (`fmt`, `clippy -D warnings`, `test
 
 ## Next steps (phase 2+)
 
-1. Obsidian plugin (desktop + mobile) on the same API: vault events + debounce, outbox persistence (IndexedDB), conflict/trash UI, selective device-local ignores, background sync constraints on Android.
+1. Obsidian plugin follow-ups: incremental scan cache, rename op + link rewrite via `fileManager.renameFile`, history/conflict UI, selective sync, Android/iOS soak + background limits; merge/deploy CORS PR before real WebView use.
 2. Migrate the remaining `obsidian-mcp` tools to hub API tools: batch_edit, append_section, update_frontmatter, move_note (with link rewrite), delete_note (to trash), related_notes, git backup job.
 3. Protocol: chunked/resumable blobs for large attachments, rename op, WebSocket/SSE change notifications, progress/events.
 4. Operations: backup/restore drill (SQLite + blob snapshot / Litestream), retention & blob GC, quota/rate limit, audit metadata log, optional TLS termination docs.

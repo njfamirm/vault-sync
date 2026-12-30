@@ -2,6 +2,7 @@
 //! reconciliation engine. Nothing in this module performs network I/O, reads
 //! the wall clock, or touches SQLite, so it can be unit-tested directly.
 
+pub mod frontmatter;
 pub mod hash;
 pub mod links;
 pub mod model;

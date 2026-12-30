@@ -315,23 +315,14 @@ fn push_outbox(
 }
 
 fn apply_op_success(state: &mut LocalState, op: &PendingOp, rev: u64) {
-    match op.kind {
-        OpKind::Put => {
-            state.files.insert(
-                op.path.clone(),
-                BaseEntry::Live {
-                    hash: op.blob_hash.clone().unwrap_or_default(),
-                    size: op.size.unwrap_or(0),
-                    rev,
-                },
-            );
-        }
-        OpKind::Delete => {
-            state
-                .files
-                .insert(op.path.clone(), BaseEntry::Deleted { rev });
-        }
-    }
+    crate::core::state::apply_op_success(
+        &mut state.files,
+        &op.kind,
+        &op.path,
+        op.blob_hash.as_deref(),
+        op.size,
+        rev,
+    );
 }
 
 enum ResolveError {

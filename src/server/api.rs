@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -170,7 +171,54 @@ pub fn router(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(max_blob_bytes)),
         )
         .layer(DefaultBodyLimit::max(max_blob_bytes))
+        .layer(axum::middleware::from_fn(cors_middleware))
         .with_state(state)
+}
+
+const CORS_ALLOW_METHODS: &str = "GET, POST, PUT, HEAD, DELETE, OPTIONS";
+const CORS_ALLOW_HEADERS: &str =
+    "Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id";
+const CORS_EXPOSE_HEADERS: &str = "Content-Type, Content-Length";
+
+fn apply_cors_headers(headers: &mut HeaderMap) {
+    // Auth is Bearer-token based (no cookies/ambient credentials), so a wildcard
+    // origin is safe and lets Obsidian desktop (app://obsidian.md) and mobile
+    // webviews call the hub directly. Tokens stay in the Authorization header.
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static(CORS_ALLOW_METHODS),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static(CORS_ALLOW_HEADERS),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_MAX_AGE,
+        HeaderValue::from_static("600"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static(CORS_EXPOSE_HEADERS),
+    );
+}
+
+/// CORS for the Obsidian plugin (desktop renderer and mobile WebViews):
+/// answers preflight OPTIONS requests with 204 and adds permissive headers to
+/// every response, including JSON errors and `/mcp`.
+async fn cors_middleware(request: Request, next: Next) -> Response {
+    if request.method() == Method::OPTIONS {
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = StatusCode::NO_CONTENT;
+        apply_cors_headers(response.headers_mut());
+        return response;
+    }
+    let mut response = next.run(request).await;
+    apply_cors_headers(response.headers_mut());
+    response
 }
 
 async fn health() -> Json<serde_json::Value> {
