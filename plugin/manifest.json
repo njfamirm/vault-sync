@@ -1,0 +1,9 @@
+{
+  "id": "vault-sync",
+  "name": "Vault Sync",
+  "version": "0.1.0",
+  "minAppVersion": "1.5.0",
+  "description": "Sync this vault with a self-hosted vault-sync hub using the shared Rust/WASM core.",
+  "author": "njfamirm",
+  "isDesktopOnly": false
+}

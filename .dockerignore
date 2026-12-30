@@ -3,6 +3,7 @@ target/
 .github/
 docs/
 tests/
+plugin/
 .vault-sync/
 .trash/
 .env

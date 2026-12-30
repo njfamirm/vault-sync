@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::model::{OpInput, OpKind};
+use crate::model::{OpInput, OpKind};
 
 /// What we last synchronized with the server for one path.
 ///
@@ -13,6 +13,33 @@ use crate::core::model::{OpInput, OpKind};
 pub enum BaseEntry {
     Live { hash: String, size: u64, rev: u64 },
     Deleted { rev: u64 },
+}
+
+/// Apply an accepted server op to the base file map. Shared by the CLI
+/// client and the WASM plugin so both record accepted ops identically.
+pub fn apply_op_success(
+    files: &mut BTreeMap<String, BaseEntry>,
+    kind: &OpKind,
+    path: &str,
+    blob_hash: Option<&str>,
+    size: Option<u64>,
+    rev: u64,
+) {
+    match kind {
+        OpKind::Put => {
+            files.insert(
+                path.to_string(),
+                BaseEntry::Live {
+                    hash: blob_hash.unwrap_or_default().to_string(),
+                    size: size.unwrap_or(0),
+                    rev,
+                },
+            );
+        }
+        OpKind::Delete => {
+            files.insert(path.to_string(), BaseEntry::Deleted { rev });
+        }
+    }
 }
 
 impl BaseEntry {

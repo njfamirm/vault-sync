@@ -20,12 +20,32 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Format
         run: cargo fmt --check
-      - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
-      - name: Test
-        run: cargo test
+      - name: Clippy (workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test (workspace)
+        run: cargo test --workspace
       - name: Build
         run: cargo build
+      - name: Install wasm target and wasm-pack
+        run: |
+          rustup target add wasm32-unknown-unknown
+          curl -sSf https://rustwasm.github.io/wasm-pack/installer/init.sh | sh
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.5.0"
+      - name: Plugin dependencies
+        working-directory: plugin
+        run: bun install --frozen-lockfile
+      - name: Plugin typecheck
+        working-directory: plugin
+        run: bun run typecheck
+      - name: Plugin tests (WASM core, mock vault, real local server)
+        working-directory: plugin
+        run: bun run test
+      - name: Plugin build (embedded WASM bundle)
+        working-directory: plugin
+        run: bun run build
       - name: Validate compose file
         run: VAULT_SYNC_MCP_TOKEN=compose-config-only docker compose -f compose.yml config -q
 

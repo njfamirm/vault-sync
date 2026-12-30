@@ -17,11 +17,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::core::model::{FileMeta, Manifest, OpKind};
-use crate::core::state::BaseEntry;
-use crate::core::time::format_timestamp_compact;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use crate::model::{FileMeta, Manifest, OpKind};
+use crate::state::BaseEntry;
+use crate::time::format_timestamp_compact;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SyncMode {
     /// Push local changes; remote-only changes are left for a later pull/sync.
     Push,
@@ -31,7 +34,7 @@ pub enum SyncMode {
     Both,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalFile {
     pub hash: String,
     pub size: u64,
@@ -40,7 +43,7 @@ pub struct LocalFile {
 /// An op the caller should persist in the outbox and push. `source_path` is
 /// where the bytes currently live on local disk (for conflict copies this is
 /// the original path, before the move is applied).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlannedOp {
     pub kind: OpKind,
     pub path: String,
@@ -50,7 +53,7 @@ pub struct PlannedOp {
     pub source_path: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Download {
     pub path: String,
     pub hash: String,
@@ -58,7 +61,8 @@ pub struct Download {
     pub rev: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "move", rename_all = "snake_case")]
 pub enum LocalMove {
     /// Rename a modified local file out of the way to preserve it.
     ToConflict { from: String, to: String },
@@ -66,7 +70,7 @@ pub enum LocalMove {
     ToTrash { path: String },
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plan {
     pub ops: Vec<PlannedOp>,
     pub downloads: Vec<Download>,
@@ -565,7 +569,7 @@ pub fn reconcile_offline(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::model::{ManifestFile, Tombstone};
+    use crate::model::{ManifestFile, Tombstone};
 
     fn lf(hash: &str) -> LocalFile {
         LocalFile {

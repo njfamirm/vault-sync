@@ -31,3 +31,9 @@ tokens.*
 # Local deployment env (deploy coordinates/tokens stay in GitHub Secrets)
 /env/production.env
 /env/*.local.env
+
+# Obsidian plugin build artifacts (main.js is committed for direct install)
+/plugin/node_modules/
+/plugin/src/wasm/pkg/
+/plugin/src/wasm/wasm-bytes.gen.ts
+/plugin/coverage/

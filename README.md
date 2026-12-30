@@ -1,6 +1,6 @@
 # vault-sync
 
-A small, self-hosted **file sync hub** for Markdown vaults (Obsidian-friendly) with a **native MCP server**, shipped as a single Rust binary.
+A small, self-hosted **file sync hub** for Markdown vaults (Obsidian-friendly) with a **native MCP server**, shipped as a single Rust binary, plus an **Obsidian plugin** (desktop + mobile) powered by the same Rust core compiled to WebAssembly.
 
 It is deliberately *not* Git-as-transport: every device keeps plain files, the server keeps only metadata, an op-log, version history, and an FTS5 index in SQLite plus content in a BLAKE3-addressed blob store. Conflicts are never resolved silently with last-write-wins: the remote copy stays at the path and local bytes are preserved as a conflict copy. History and restore are server-side and forward-only, and offline edits wait in a durable outbox.
 
@@ -10,6 +10,9 @@ It is deliberately *not* Git-as-transport: every device keeps plain files, the s
  vault B (CLI) ──┘                           └── Blob store: blobs/<vault>/<hash[..2]>/<hash> (BLAKE3)
  MCP client ── stdio JSON-RPC ──► vault-sync mcp ── same HTTP API (same binary, pure Rust)
  Remote MCP client ── Streamable HTTP POST /mcp (Bearer) ──► vault-sync serve (in-process backend)
+
+ Obsidian plugin (desktop/mobile) ── fetch + Bearer ──► vault-sync serve
+   └─ main.js (thin TS UI + Obsidian adapter) + embedded WASM from crates/vault-sync-core
 ```
 
 ## Why
@@ -17,6 +20,7 @@ It is deliberately *not* Git-as-transport: every device keeps plain files, the s
 - **Git as a real-time transport** between phones, desktops, and agents produces merge conflicts, bloats on binaries, and couples every writer to one branch.
 - **vault-sync** gives files a server-sequenced `seq`/`rev`, content-addressed blobs, explicit `409` conflicts, tombstones, history/restore, and an offline outbox.
 - **MCP is built in** (no Node sidecar): the same binary exposes vault read/search/write/edit/link tools over stdio against the hub API, so tools and devices share one source of truth and one conflict model.
+- **The Obsidian plugin runs the same Rust core** (`crates/vault-sync-core` compiled to WASM): reconciliation, BLAKE3, path/NFC rules, link parser/resolver/rewriter, frontmatter and Persian normalization are never reimplemented in TypeScript.
 
 ## Quick start
 
@@ -119,7 +123,7 @@ curl -sS -X POST https://obsidian.njfamirm.ir/mcp \
 - **Existing blobs are never re-uploaded**: before every blob upload the client sends `HEAD /blobs/{hash}` and skips `PUT` when the server already has it. This covers local renames (delete old path + put new path with the unchanged hash), duplicate files, a fresh device reusing vault content, and resuming a sync that crashed after uploading a blob but before pushing its op. `PUT` stays idempotent as a backstop; `tests/blob_upload.rs` counts HEAD/PUT requests for each case.
 - **Ops** are `put` or `delete` with `path`, `base_rev`, and a `client_op_id`. The server assigns each accepted op the next per-vault `seq`; a file's `rev` is the `seq` that last changed it. Replaying the same `client_op_id` returns the original `seq` without creating a new op.
 - **Conflicts**: a `put` on a live file is accepted only when `base_rev == current rev`; a `delete` requires a live file at that exact rev. Otherwise the server returns HTTP `409` with the current remote state and changes nothing. Creating/re-creating a path accepts `base_rev = 0` or the tombstone rev.
-- **Device policy** (in the pure engine, `src/core/reconcile.rs`):
+- **Device policy** (in the pure engine, `crates/vault-sync-core/src/reconcile.rs`):
   - remote changed, local unchanged → download remote (atomic temp + rename); remote deleted → move local file to `.trash/<timestamp>/...`.
   - local changed, remote unchanged → enqueue a `put`/`delete` with the server rev as `base_rev`.
   - both changed differently → remote stays at the path; local bytes are renamed to `name (conflict <device> <UTC timestamp>).ext` and then synced as a new file.
@@ -209,10 +213,26 @@ GitHub Secrets (names only; values never committed/logged): `DEPLOY_SSH_KEY` (pa
 2. Point clients at `vault-sync.internal:3102/mcp` and soak-test; take a backup of the `vault-sync_vault_data` volume.
 3. Move the `mcp.internal` alias to the `vault-sync` service (compose alias change on the `proxy` network) and remove it from `obsidian-mcp`; only then stop/remove `obsidian-mcp` (keep its data/backup until the new vault is verified).
 
+## Obsidian plugin (shared Rust/WASM core)
+
+`plugin/` contains a desktop + mobile Obsidian plugin (`isDesktopOnly: false`) that syncs a vault with the hub: initial sync via manifest/blobs/ops, vault-event watcher with debounce, durable offline outbox, conflict copies, `.trash` moves, and atomic writes staged under `.vault-sync/tmp/`. TypeScript is only the UI and Obsidian `Vault`/`DataAdapter` shell; all sync/hash/path/link/frontmatter/Persian logic comes from the shared core compiled through `crates/vault-sync-wasm` (wasm-bindgen) and embedded in `main.js` — no remote code or WASM fetch.
+
+```bash
+# Prereqs: Rust + wasm32-unknown-unknown + wasm-pack, Bun 1.5+
+cd plugin
+bun install --frozen-lockfile
+bun run build        # wasm-pack build + embed WASM + esbuild -> plugin/main.js
+bun run typecheck
+bun test             # WASM wrapper/links/frontmatter, mock vault+hub sync, real local server smoke
+```
+
+Install manually by copying `plugin/main.js`, `plugin/manifest.json`, and `plugin/styles.css` into `<vault>/.obsidian/plugins/vault-sync/` and enabling the plugin. Configure server URL (`https://obsidian.njfamirm.ir`), vault ID, device token, and device label in the plugin settings. See [`plugin/README.md`](plugin/README.md) for details, ignored paths (including the plugin's own `data.json`), privacy notes, and MVP limits. The server CORS middleware in this PR must be deployed before browser/WebView clients can call the hub.
+
 ## Security and data hygiene
 
 - Per-device random 256-bit tokens (`vs_...`); only the BLAKE3 hash is stored. Revocation is immediate. Tokens are shown once by admin commands, never logged, and saved in `.vault-sync/config.json` with mode `0600`. Deployment bootstrap tokens (`VAULT_SYNC_BOOTSTRAP_TOKEN`) follow the same hash-only rule; raw values live only in GitHub Secrets/container env.
 - Every query is vault-scoped; tests cover cross-vault denials and revoked tokens. Blob storage is scoped per vault.
+- **CORS:** the hub answers preflight `OPTIONS` with `204` and sends `Access-Control-Allow-Origin: *` plus allowed methods/headers (`Authorization`, `Content-Type`, `Accept`, `MCP-Protocol-Version`, `Mcp-Session-Id`) on every response, including errors and `/mcp`. This is safe because authentication is explicit Bearer headers only (no cookies or ambient credentials) and lets Obsidian desktop (`app://obsidian.md`) and mobile WebViews call the hub.
 - Paths are NFC-normalized, validated against traversal/reserved components, and checked for symlink escapes on the client. Request bodies and batch sizes are bounded (`--max-blob-bytes`, default 64 MiB; 500 ops/batch; 2 MiB JSON batches).
 - **Server-trusted in this MVP**: the server sees plaintext file contents (needed for FTS5 and MCP). Use TLS/reverse proxy and disk encryption; E2EE is deliberately deferred (see roadmap).
 - Never commit `.vault-sync/`, `.trash/`, tokens, `.env` files, or real vault data. `.gitignore` covers them; tests use generated fake data only.
@@ -223,7 +243,7 @@ Current limits: single-node SQLite, whole-file (not chunked/resumable) blobs, no
 
 Next phases:
 
-1. **Obsidian plugin** (desktop + mobile) using the same API with vault events, debounce, offline queue, and status UI; device-local files opt-out.
+1. **Obsidian plugin follow-ups:** incremental scan cache (mtime/size), rename op + link rewrite via Obsidian `fileManager.renameFile`, history/conflict UI, Android/iOS soak, background sync limits (MVP shipped in `plugin/`, ADR-0005).
 2. **Migrate `obsidian-mcp` tools** onto the hub API: batch edit, append section, update frontmatter, move with link rewrite, delete-to-trash, git backup job.
 3. **Sync hardening**: chunked/resumable large files, rename ops, retention/GC, WebSocket/SSE notifications, SQLite backup (e.g. Litestream) + restore drills, quota/rate limits, audit log.
 4. **E2EE option** per vault with a trusted local MCP bridge for search, plus optional Postgres/S3 backends.
@@ -232,14 +252,14 @@ Next phases:
 
 ```bash
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 cargo build
 ```
 
-Tests: pure engine unit tests (`src/core`), in-process HTTP API tests (`tests/api.rs`, including Persian FTS and legacy-DB reindex migration), end-to-end CLI tests spawning the real server binary (`tests/e2e.rs`, including crash cut points between file apply and state save), MCP stdio tests (`tests/mcp.rs`), HTTP MCP end-to-end tests with bootstrap-token lifecycle and CLI interop (`tests/mcp_http.rs`), and a counting-server test for HEAD/PUT blob deduplication (`tests/blob_upload.rs`).
+Tests: pure engine unit tests (`crates/vault-sync-core`, also exercised natively in `crates/vault-sync-wasm`), in-process HTTP API tests (`tests/api.rs`, including Persian FTS, legacy-DB reindex migration, CORS preflight), end-to-end CLI tests spawning the real server binary (`tests/e2e.rs`, including crash cut points), MCP stdio tests (`tests/mcp.rs`), HTTP MCP end-to-end tests (`tests/mcp_http.rs`), counting-server blob upload tests (`tests/blob_upload.rs`), and plugin tests (`plugin/tests/`: WASM wrapper, links/frontmatter, mock vault+hub sync, real local server smoke).
 
-Layout: `src/core` (pure models, path/hash/link/search helpers, reconciliation engine — no network, no SQLite, no clock), `src/server` (axum API, SQLite, blob store), `src/client` (HTTP client, state/outbox store, sync orchestration, CLI), `src/mcp` (protocol, tool registry, stdio loop).
+Layout: `crates/vault-sync-core` (pure models, path/hash/link/frontmatter/Persian helpers, reconciliation engine — no network, no SQLite, no clock), `crates/vault-sync-wasm` (wasm-bindgen facade for the plugin), `src/` (root crate re-exports the core as `vault_sync::core`; `server` axum/SQLite/blobs, `client` CLI/sync I/O, `mcp` stdio+HTTP handlers), `plugin/` (Obsidian TS shell + embedded WASM build).
 
 ## License
 

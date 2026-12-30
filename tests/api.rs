@@ -78,6 +78,31 @@ async fn call(
     (status, bytes)
 }
 
+async fn call_with_headers(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: Body,
+) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let request = builder.body(body).unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec();
+    (status, headers, bytes)
+}
+
 async fn get_json(app: &Router, uri: &str, token: Option<&str>) -> (StatusCode, Value) {
     let (status, bytes) = call(app, Method::GET, uri, token, Body::empty(), None).await;
     let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
@@ -1388,4 +1413,108 @@ fn bootstrap_device_provisioning_is_hashed_rotated_and_vault_scoped() {
         .unwrap();
     assert_eq!(stored, vault_sync::server::db::hash_token(&t3));
     assert_ne!(stored, t3);
+}
+
+#[tokio::test]
+async fn cors_preflight_and_headers_allow_obsidian_plugin_clients() {
+    let t = test_app(1024);
+
+    // Preflight for a sync API request from an Obsidian origin.
+    let (status, headers, body) = call_with_headers(
+        &t.app,
+        Method::OPTIONS,
+        "/v1/vaults/alpha/ops",
+        &[
+            ("origin", "app://obsidian.md"),
+            ("access-control-request-method", "POST"),
+            (
+                "access-control-request-headers",
+                "authorization, content-type",
+            ),
+        ],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(body.is_empty());
+    assert_eq!(headers.get("access-control-allow-origin").unwrap(), "*");
+    let methods = headers
+        .get("access-control-allow-methods")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    for method in ["GET", "POST", "PUT", "HEAD", "DELETE", "OPTIONS"] {
+        assert!(methods.contains(method), "missing {method}: {methods}");
+    }
+    let allowed_headers = headers
+        .get("access-control-allow-headers")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    for name in ["Authorization", "Content-Type", "MCP-Protocol-Version"] {
+        assert!(
+            allowed_headers.contains(name),
+            "missing {name}: {allowed_headers}"
+        );
+    }
+    assert_eq!(headers.get("access-control-max-age").unwrap(), "600");
+
+    // Preflight for HTTP MCP (mobile/desktop webview) also succeeds.
+    let (status, headers, _) = call_with_headers(
+        &t.app,
+        Method::OPTIONS,
+        "/mcp",
+        &[
+            ("origin", "capacitor://localhost"),
+            ("access-control-request-method", "POST"),
+            (
+                "access-control-request-headers",
+                "authorization, mcp-protocol-version",
+            ),
+        ],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(headers.get("access-control-allow-origin").unwrap(), "*");
+
+    // Actual responses (public, error and authenticated) carry CORS headers.
+    let (_, headers, _) = call_with_headers(
+        &t.app,
+        Method::GET,
+        "/healthz",
+        &[("origin", "app://obsidian.md")],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(headers.get("access-control-allow-origin").unwrap(), "*");
+
+    let (status, headers, _) = call_with_headers(
+        &t.app,
+        Method::GET,
+        "/v1/vaults/alpha/manifest",
+        &[("origin", "app://obsidian.md")],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(headers.get("access-control-allow-origin").unwrap(), "*");
+
+    let (status, headers, _) = call_with_headers(
+        &t.app,
+        Method::GET,
+        "/v1/vaults/alpha/manifest",
+        &[
+            ("origin", "app://obsidian.md"),
+            ("authorization", &format!("Bearer {}", t.token_alpha)),
+        ],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers.get("access-control-allow-origin").unwrap(), "*");
+    assert_eq!(
+        headers.get("access-control-expose-headers").unwrap(),
+        "Content-Type, Content-Length"
+    );
 }
