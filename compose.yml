@@ -31,6 +31,18 @@ services:
           - vault-sync.internal
           - vault-sync
 
+    # Public HTTPS via the shared Traefik on the `proxy` network (same pattern
+    # as zed/baharban): Cloudflare proxied CNAME obsidian.njfamirm.ir -> uk.njfamirm.ir.
+    # Traefik terminates TLS (LE) on websecure and applies the edge rate-limit chain.
+    labels:
+      traefik.enable: 'true'
+      traefik.docker.network: proxy
+      traefik.http.routers.vaultsync.entrypoints: websecure
+      traefik.http.routers.vaultsync.middlewares: edge@file
+      traefik.http.routers.vaultsync.rule: Host(`obsidian.njfamirm.ir`)
+      traefik.http.routers.vaultsync.service: vaultsync
+      traefik.http.services.vaultsync.loadbalancer.server.port: '3102'
+
     read_only: true
     tmpfs:
       - /tmp:rw,nosuid,size=64m

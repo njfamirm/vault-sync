@@ -72,14 +72,15 @@ Example MCP client entry (placeholders only):
 
 `vault-sync serve` also exposes a **stateless Streamable HTTP MCP** endpoint at `POST /mcp`:
 
-- **URL (inside the `proxy` Docker network):** `http://vault-sync.internal:3102/mcp` (temporary alias until the `obsidian-mcp` cutover; container name `vault-sync` also resolves on that network).
+- **Public HTTPS URL:** `https://obsidian.njfamirm.ir/mcp` (Cloudflare-proxied CNAME to the server; Traefik `websecure` router for Host(obsidian.njfamirm.ir) with the shared `edge@file` rate-limit middleware, forwarding to `vault-sync:3102` on the `proxy` network).
+- **URL (inside the `proxy` Docker network):** `http://vault-sync.internal:3102/mcp` (alias until the `obsidian-mcp` cutover; container name `vault-sync` also resolves on that network).
 - **Auth:** `Authorization: Bearer <device-token>` — a per-device token from `admin init`/`admin device-add`, or the deployment bootstrap token passed as `VAULT_SYNC_MCP_TOKEN`/`VAULT_SYNC_BOOTSTRAP_TOKEN` (only its BLAKE3 hash is stored; never logged).
 - **Transport:** JSON-RPC 2.0 over HTTP `POST`; single request object → `application/json` response; notifications (`notifications/initialized`, …) → `202 Accepted` with empty body; invalid JSON → `400` with JSON-RPC `-32700`; `GET`/`DELETE /mcp` → `405` (no server-push SSE/session state). Methods: `initialize`, `ping`, `tools/list`, `tools/call` with the same nine tools and conflict/untrusted rules as stdio.
 - **Client config sketch (Zed / remote MCP clients):**
 
 ```json
 {
-  "url": "http://vault-sync.internal:3102/mcp",
+  "url": "https://obsidian.njfamirm.ir/mcp",
   "headers": { "Authorization": "Bearer <DEVICE_TOKEN>" }
 }
 ```
@@ -87,7 +88,7 @@ Example MCP client entry (placeholders only):
 Remote clients must be able to reach the server (the Docker-only alias is not public DNS; use the existing tunnel/VPN path). Local quick test:
 
 ```bash
-curl -sS -X POST http://127.0.0.1:3102/mcp \
+curl -sS -X POST https://obsidian.njfamirm.ir/mcp \
   -H "Authorization: Bearer <TOKEN>" -H 'Content-Type: application/json' \
   -H 'Accept: application/json, text/event-stream' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
@@ -185,7 +186,7 @@ docker build -t ghcr.io/njfamirm/vault-sync:local .
 VAULT_SYNC_MCP_TOKEN=<64-hex-token> docker compose -f compose.yml up -d
 ```
 
-Published image: `ghcr.io/njfamirm/vault-sync:latest` and `:${GIT_SHA}` (linux/amd64). Compose service details (`compose.yml`): container `vault-sync`, port `3102` inside the external `proxy` network (aliases `vault-sync.internal`, `vault-sync`; no published ports), named volume `vault_data:/data`, `init: true`, `read_only: true`, `tmpfs /tmp`, `cap_drop: ALL`, `no-new-privileges`, user `1001:1001`, CPU/memory/pids limits, `journald` logging (tag `vault-sync`), `restart: unless-stopped`, healthcheck via `vault-sync healthcheck` (the binary itself; no curl/node in the image).
+Published image: `ghcr.io/njfamirm/vault-sync:latest` and `:${GIT_SHA}` (linux/amd64). Compose service details (`compose.yml`): container `vault-sync`, port `3102` inside the external `proxy` network (aliases `vault-sync.internal`, `vault-sync`; no published ports), Traefik labels for public HTTPS Host(obsidian.njfamirm.ir) on `websecure` with `edge@file` and service port `3102`, named volume `vault_data:/data`, `init: true`, `read_only: true`, `tmpfs /tmp`, `cap_drop: ALL`, `no-new-privileges`, user `1001:1001`, CPU/memory/pids limits, `journald` logging (tag `vault-sync`), `restart: unless-stopped`, healthcheck via `vault-sync healthcheck` (the binary itself; no curl/node in the image). The public endpoint is protected by Bearer auth on every vault/MCP route; only `GET /healthz` is unauthenticated, and the edge middleware rate-limits requests. Cloudflare proxies `obsidian.njfamirm.ir` to the server's Traefik; TLS is terminated at Traefik (Let's Encrypt).
 
 Environment: `VAULT_SYNC_DATA_DIR=/data`, `VAULT_SYNC_BIND=0.0.0.0:3102`, `VAULT_SYNC_VAULT_ID=main`, `VAULT_SYNC_MCP_TOKEN` → `VAULT_SYNC_BOOTSTRAP_TOKEN`, `VAULT_SYNC_BOOTSTRAP_DEVICE=mcp` (optional `VAULT_SYNC_MAX_BLOB_BYTES`). The bootstrap token is hashed into the devices table at startup; rotating the secret updates the same device row and invalidates the previous token.
 
