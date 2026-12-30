@@ -37,7 +37,8 @@ cargo build
 - **CI/CD**: GitHub Actions only; secrets in GitHub Secrets (`DEPLOY_SSH_KEY`, `PRODUCTION_ENV`, `VAULT_SYNC_MCP_TOKEN`); publish to GHCR with `GITHUB_TOKEN`; deploy over SSH (`DOCKER_HOST=ssh://...` via cloudflared ProxyCommand + pinned host key); never commit/print secrets or private keys.
 - **HTTP MCP `/mcp`**: stateless Streamable HTTP; JSON-RPC single object; JSON response; notifications → 202 empty; GET/DELETE → 405; Bearer device/bootstrap token; in-process backend must keep the same validation/conflict rules as the API. Stdio stays supported.
 - **Bootstrap token**: `VAULT_SYNC_BOOTSTRAP_TOKEN`/`VAULT_SYNC_VAULT_ID`/`VAULT_SYNC_BOOTSTRAP_DEVICE` at server startup; only hash stored; rotation reuses the named device and invalidates the old hash; same revoked token stays revoked; cross-vault reuse rejected.
-- **Cutover**: `obsidian-mcp` keeps `mcp.internal` and stays running until deliberate cutover; `vault-sync` temporarily uses `vault-sync.internal` on the `proxy` network. Do not modify/stop `obsidian-mcp` during deployment of vault-sync.
+- **Public HTTPS**: Traefik labels on the compose service route Host(obsidian.njfamirm.ir) on `websecure` with `edge@file` to port 3102 (Cloudflare-proxied CNAME to the UK server). Never expose `/mcp`, `/v1/...` without Bearer auth; only `GET /healthz` is public; admin commands stay local CLI.
+- **Cutover**: `obsidian-mcp` keeps `mcp.internal` and stays running until deliberate cutover; `vault-sync` also uses `vault-sync.internal` on the `proxy` network and `https://obsidian.njfamirm.ir`. Do not modify/stop `obsidian-mcp` during deployment of vault-sync.
 
 ## Docs
 
