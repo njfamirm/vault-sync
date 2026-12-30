@@ -9,4 +9,5 @@ pub mod path;
 pub mod reconcile;
 pub mod search;
 pub mod state;
+pub mod text;
 pub mod time;

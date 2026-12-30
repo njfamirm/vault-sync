@@ -16,6 +16,7 @@ pub const META_DIR: &str = ".vault-sync";
 pub const CONFIG_FILE: &str = "config.json";
 pub const STATE_FILE: &str = "state.json";
 pub const OUTBOX_BLOBS_DIR: &str = "outbox-blobs";
+pub const TMP_DIR: &str = "tmp";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -46,6 +47,13 @@ pub fn outbox_blobs_dir(root: &Path) -> PathBuf {
     meta_dir(root).join(OUTBOX_BLOBS_DIR)
 }
 
+/// Directory for in-progress atomic vault-file writes. It lives inside the
+/// ignored `.vault-sync/` metadata directory so a crash can never leave a
+/// temp file in a user-visible folder where `scan_local` would sync it.
+pub fn tmp_dir(root: &Path) -> PathBuf {
+    meta_dir(root).join(TMP_DIR)
+}
+
 pub fn outbox_blob_path(root: &Path, hash: &str) -> PathBuf {
     outbox_blobs_dir(root).join(hash)
 }
@@ -55,10 +63,33 @@ pub fn init_vault(root: &Path) -> AppResult<()> {
     fs::create_dir_all(root)?;
     fs::create_dir_all(meta_dir(root))?;
     fs::create_dir_all(outbox_blobs_dir(root))?;
+    fs::create_dir_all(tmp_dir(root))?;
     if !state_path(root).exists() {
         save_state(root, &LocalState::default())?;
     }
     Ok(())
+}
+
+/// Best-effort removal of leftover temp files from interrupted writes. Called
+/// at the start of a sync; errors are ignored because the directory is
+/// internal scratch space and never participates in synchronization.
+pub fn cleanup_tmp_dir(root: &Path) -> usize {
+    let dir = tmp_dir(root);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        if entry
+            .file_type()
+            .map(|kind| kind.is_file())
+            .unwrap_or(false)
+            && fs::remove_file(entry.path()).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 pub fn load_state(root: &Path) -> AppResult<LocalState> {
@@ -242,8 +273,13 @@ pub fn write_local_atomic(
     fs::create_dir_all(&parent)?;
     // Re-check now that parent directories exist.
     let dest = safe_join(root, &normalized)?;
-    let tmp = parent.join(format!(
-        ".vault-sync-tmp-{}-{}",
+    // Stage the temp file under `.vault-sync/tmp` (same filesystem, ignored
+    // by scanning) so an interrupted write cannot leave a stray file inside
+    // a user-visible folder.
+    let staging = tmp_dir(root);
+    fs::create_dir_all(&staging)?;
+    let tmp = staging.join(format!(
+        "file-{}-{}.tmp",
         std::process::id(),
         uuid::Uuid::new_v4()
     ));
@@ -358,4 +394,160 @@ pub fn cleanup_outbox_blobs(root: &Path, state: &LocalState) -> AppResult<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::path::PathError;
+    use crate::core::state::BaseEntry;
+
+    #[test]
+    fn atomic_write_replaces_content_and_leaves_no_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("state.json");
+        atomic_write(&target, b"first", None).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+        atomic_write(&target, b"second-longer", None).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"second-longer");
+        let names: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["state.json".to_string()]);
+    }
+
+    #[test]
+    fn state_roundtrip_is_atomic_and_has_no_leftover_temps() {
+        let dir = tempfile::tempdir().unwrap();
+        init_vault(dir.path()).unwrap();
+        let mut state = LocalState {
+            cursor: 7,
+            ..LocalState::default()
+        };
+        state.files.insert(
+            "notes/a.md".into(),
+            BaseEntry::Live {
+                hash: "a".repeat(64),
+                size: 3,
+                rev: 7,
+            },
+        );
+        save_state(dir.path(), &state).unwrap();
+        let loaded = load_state(dir.path()).unwrap();
+        assert_eq!(loaded.cursor, 7);
+        assert!(loaded.files.contains_key("notes/a.md"));
+
+        // A stale temp file left by a killed process before rename (e.g.
+        // `.state.json.tmp-...` written by `atomic_write`) must not affect
+        // loading the last committed state.
+        let stale = meta_dir(dir.path()).join(".state.json.tmp-123-stale");
+        fs::write(&stale, b"{broken").unwrap();
+        let loaded = load_state(dir.path()).unwrap();
+        assert_eq!(loaded.cursor, 7);
+
+        let mut names: Vec<String> = fs::read_dir(meta_dir(dir.path()))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert!(names.contains(&"state.json".to_string()));
+        assert!(stale.exists());
+        // Successful saves never accumulate temp files of their own.
+        save_state(dir.path(), &loaded).unwrap();
+        let temps = fs::read_dir(meta_dir(dir.path()))
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .map(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+                    .unwrap_or(false)
+            })
+            .count();
+        assert_eq!(temps, 1, "only the simulated stale temp should remain");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_is_written_with_private_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        init_vault(dir.path()).unwrap();
+        let config = Config {
+            url: "http://127.0.0.1:1".into(),
+            vault_id: "main".into(),
+            token: "vs_test_placeholder".into(),
+            device: "device".into(),
+        };
+        save_config(dir.path(), &config).unwrap();
+        let mode = fs::metadata(config_path(dir.path()))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn vault_file_writes_use_meta_tmp_and_verify_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        init_vault(dir.path()).unwrap();
+        let content = b"downloaded content";
+        let hash = hash_bytes(content);
+
+        // Wrong expected hash: nothing written, no temp left behind.
+        let err =
+            write_local_atomic(dir.path(), "notes/a.md", content, &"0".repeat(64)).unwrap_err();
+        assert!(matches!(err, AppError::Message(_)));
+        assert!(!dir.path().join("notes/a.md").exists());
+        assert_eq!(cleanup_tmp_dir(dir.path()), 0);
+
+        write_local_atomic(dir.path(), "notes/a.md", content, &hash).unwrap();
+        assert_eq!(fs::read(dir.path().join("notes/a.md")).unwrap(), content);
+        // No temp files in the user-visible folder, and the staging dir is empty.
+        let names: Vec<String> = fs::read_dir(dir.path().join("notes"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["a.md".to_string()]);
+        assert_eq!(fs::read_dir(tmp_dir(dir.path())).unwrap().count(), 0);
+
+        // Overwriting via atomic rename preserves only the new content.
+        let content2 = b"updated content";
+        write_local_atomic(dir.path(), "notes/a.md", content2, &hash_bytes(content2)).unwrap();
+        assert_eq!(fs::read(dir.path().join("notes/a.md")).unwrap(), content2);
+    }
+
+    #[test]
+    fn leftover_staging_temp_is_never_scanned_or_synced_and_gets_cleaned() {
+        let dir = tempfile::tempdir().unwrap();
+        init_vault(dir.path()).unwrap();
+        fs::write(dir.path().join("note.md"), "hello").unwrap();
+        let leftover = tmp_dir(dir.path()).join("file-999-dead.tmp");
+        fs::write(&leftover, "partial").unwrap();
+        let scanned = scan_local(dir.path()).unwrap();
+        assert_eq!(scanned.keys().collect::<Vec<_>>(), vec!["note.md"]);
+        assert_eq!(cleanup_tmp_dir(dir.path()), 1);
+        assert!(!leftover.exists());
+        let scanned = scan_local(dir.path()).unwrap();
+        assert_eq!(scanned.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_local_atomic_never_follows_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        init_vault(dir.path()).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("target.md"), "outside").unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
+        let content = b"payload";
+        let err = write_local_atomic(dir.path(), "link/target.md", content, &hash_bytes(content))
+            .unwrap_err();
+        assert!(matches!(err, AppError::Path(PathError::Symlink(_))));
+        assert_eq!(
+            fs::read(outside.path().join("target.md")).unwrap(),
+            b"outside"
+        );
+    }
 }

@@ -89,6 +89,7 @@ Example MCP client entry (placeholders only):
 ## How sync works
 
 - **Blobs** are addressed by BLAKE3 (64 lowercase hex). `PUT /blobs/{hash}` verifies the hash and rejects bodies over the limit (default 64 MiB). Blobs are scoped per vault.
+- **Existing blobs are never re-uploaded**: before every blob upload the client sends `HEAD /blobs/{hash}` and skips `PUT` when the server already has it. This covers local renames (delete old path + put new path with the unchanged hash), duplicate files, a fresh device reusing vault content, and resuming a sync that crashed after uploading a blob but before pushing its op. `PUT` stays idempotent as a backstop; `tests/blob_upload.rs` counts HEAD/PUT requests for each case.
 - **Ops** are `put` or `delete` with `path`, `base_rev`, and a `client_op_id`. The server assigns each accepted op the next per-vault `seq`; a file's `rev` is the `seq` that last changed it. Replaying the same `client_op_id` returns the original `seq` without creating a new op.
 - **Conflicts**: a `put` on a live file is accepted only when `base_rev == current rev`; a `delete` requires a live file at that exact rev. Otherwise the server returns HTTP `409` with the current remote state and changes nothing. Creating/re-creating a path accepts `base_rev = 0` or the tombstone rev.
 - **Device policy** (in the pure engine, `src/core/reconcile.rs`):
@@ -98,6 +99,20 @@ Example MCP client entry (placeholders only):
   - local deletion vs remote change → remote stays; the local deletion is discarded (reported as a conflict).
 - **Offline**: `sync` compares local files against the last synced base and stores pending ops plus stashed blobs in `.vault-sync/`. The outbox is flushed with the same stable `client_op_id`s when the server is reachable again; conflicts are resolved without losing local bytes.
 - **History / trash / restore**: every `put` (and restore) records a `file_versions` row; blobs are retained. Delete creates a tombstone (`files.deleted = 1`), listed by `trash`. Restore picks a version (latest by default) and applies it as a new forward `put` at the current rev, so history is never rewritten.
+- **Crash safety**: every local state write (`state.json`, `config.json`, outbox blobs) and every downloaded/restored vault file is staged as a temp file, fsynced, then atomically renamed. Vault-file temp files are staged under `.vault-sync/tmp/` (never scanned or synced), and leftover temp files are cleaned at the start of the next sync. An interrupted sync is replay-safe: already-applied downloads, conflict copies, and trash moves converge on the next run without new ops; pending outbox ops keep their stable `client_op_id` (the server returns the original `seq` on replay); already-uploaded blobs are skipped via HEAD. No cut point between file application and state save loses bytes or corrupts state.
+
+### Search and Persian normalization
+
+FTS5 indexes `.md` titles and bodies after `normalize_persian`, and the same function is applied to queries:
+
+- Arabic `ي`/`ى` -> Persian `ی`; Arabic `ك` -> `ک`; `ة`/`ۀ` -> `ه`; `آ`/`أ`/`إ`/`ٱ` -> `ا`.
+- Diacritics/harakat and tatweel are removed.
+- ZWNJ/ZWJ and other zero-width format characters are removed (`می‌رود` -> `میرود`); whitespace runs collapse to one space.
+- Persian and Arabic-Indic digits become ASCII `0-9`.
+- Bare multi-word queries (up to 5 words) are ORed over adjacent-merged spellings, so `می رود` also matches `میرود`/`می‌رود`. Double-quoted `"..."` phrases are exact ordered phrases (each word normalized).
+- Known limit: a note that spells a compound only with a space (`می رود`) is indexed as two tokens and is not matched by a single joined query (`میرود`) without a space; query it spaced (`می رود`) or as a quoted phrase. There is no stemming or morphological splitting.
+- Titles/snippets returned by search contain the normalized text.
+- `PRAGMA user_version = 2` records the search format. Opening an older/legacy database rebuilds `notes_fts` from live `.md` blobs in one transaction (forward-only; files, history, and blobs are untouched; missing/non-UTF-8 blobs are skipped without failing startup).
 
 ## HTTP API (v1)
 
@@ -113,7 +128,7 @@ All vault endpoints require `Authorization: Bearer <device-token>` and are scope
 | `GET /v1/vaults/{vault}/history?path=` | Version history for a path. |
 | `GET /v1/vaults/{vault}/trash` | Deleted paths with their last version. |
 | `POST /v1/vaults/{vault}/restore` | `{ "path": "...", "version_id": 12 }` (version optional). |
-| `GET /v1/vaults/{vault}/search?q=&limit=` | FTS5 search over `.md` files (safe quoted prefix terms). |
+| `GET /v1/vaults/{vault}/search?q=&limit=` | FTS5 search over `.md` files (normalized Persian terms, quoted phrases). |
 | `GET /v1/vaults/{vault}/links?path=` | Wikilink targets, resolved/unresolved, backlinks. |
 
 ## MCP tools
@@ -142,7 +157,7 @@ Link resolution uses explicit rules only: exact path, `target + ".md"`, path wit
 
 ## MVP limits and roadmap
 
-Current limits: single-node SQLite, whole-file (not chunked/resumable) blobs, no realtime push (run `sync`/`pull`; no WebSocket/SSE yet), no server-side rename (rename = delete + create with conflict-copy protection), MCP reads text only, FTS uses SQLite `unicode61` without custom Persian normalization, no blob GC/retention policy, no E2EE, no quota/rate limiting.
+Current limits: single-node SQLite, whole-file (not chunked/resumable) blobs, no realtime push (run `sync`/`pull`; no WebSocket/SSE yet), no server-side rename (rename = delete + create with conflict-copy protection), MCP reads text only, FTS normalizes Persian orthography but does not stem or split joined words, no blob GC/retention policy, no E2EE, no quota/rate limiting.
 
 Next phases:
 
@@ -160,7 +175,7 @@ cargo test
 cargo build
 ```
 
-Tests: pure engine unit tests (`src/core`), in-process HTTP API tests (`tests/api.rs`), end-to-end CLI tests spawning the real server binary (`tests/e2e.rs`), and MCP stdio tests (`tests/mcp.rs`).
+Tests: pure engine unit tests (`src/core`), in-process HTTP API tests (`tests/api.rs`, including Persian FTS and legacy-DB reindex migration), end-to-end CLI tests spawning the real server binary (`tests/e2e.rs`, including crash cut points between file apply and state save), MCP stdio tests (`tests/mcp.rs`), and a counting-server test for HEAD/PUT blob deduplication (`tests/blob_upload.rs`).
 
 Layout: `src/core` (pure models, path/hash/link/search helpers, reconciliation engine — no network, no SQLite, no clock), `src/server` (axum API, SQLite, blob store), `src/client` (HTTP client, state/outbox store, sync orchestration, CLI), `src/mcp` (protocol, tool registry, stdio loop).
 
