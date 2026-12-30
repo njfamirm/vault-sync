@@ -9,6 +9,7 @@ It is deliberately *not* Git-as-transport: every device keeps plain files, the s
                  ├── HTTP + Bearer token ───► vault-sync serve (axum)
  vault B (CLI) ──┘                           └── Blob store: blobs/<vault>/<hash[..2]>/<hash> (BLAKE3)
  MCP client ── stdio JSON-RPC ──► vault-sync mcp ── same HTTP API (same binary, pure Rust)
+ Remote MCP client ── Streamable HTTP POST /mcp (Bearer) ──► vault-sync serve (in-process backend)
 ```
 
 ## Why
@@ -67,6 +68,31 @@ Example MCP client entry (placeholders only):
 }
 ```
 
+### MCP over HTTP (Streamable HTTP)
+
+`vault-sync serve` also exposes a **stateless Streamable HTTP MCP** endpoint at `POST /mcp`:
+
+- **URL (inside the `proxy` Docker network):** `http://vault-sync.internal:3102/mcp` (temporary alias until the `obsidian-mcp` cutover; container name `vault-sync` also resolves on that network).
+- **Auth:** `Authorization: Bearer <device-token>` — a per-device token from `admin init`/`admin device-add`, or the deployment bootstrap token passed as `VAULT_SYNC_MCP_TOKEN`/`VAULT_SYNC_BOOTSTRAP_TOKEN` (only its BLAKE3 hash is stored; never logged).
+- **Transport:** JSON-RPC 2.0 over HTTP `POST`; single request object → `application/json` response; notifications (`notifications/initialized`, …) → `202 Accepted` with empty body; invalid JSON → `400` with JSON-RPC `-32700`; `GET`/`DELETE /mcp` → `405` (no server-push SSE/session state). Methods: `initialize`, `ping`, `tools/list`, `tools/call` with the same nine tools and conflict/untrusted rules as stdio.
+- **Client config sketch (Zed / remote MCP clients):**
+
+```json
+{
+  "url": "http://vault-sync.internal:3102/mcp",
+  "headers": { "Authorization": "Bearer <DEVICE_TOKEN>" }
+}
+```
+
+Remote clients must be able to reach the server (the Docker-only alias is not public DNS; use the existing tunnel/VPN path). Local quick test:
+
+```bash
+curl -sS -X POST http://127.0.0.1:3102/mcp \
+  -H "Authorization: Bearer <TOKEN>" -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
+```
+
 ## CLI
 
 | Command | Purpose |
@@ -121,6 +147,7 @@ All vault endpoints require `Authorization: Bearer <device-token>` and are scope
 | Method & path | Description |
 | --- | --- |
 | `GET /healthz` | Public health/version check. |
+| `POST /mcp` | Stateless Streamable HTTP MCP (Bearer device/bootstrap token; JSON-RPC 2.0; notifications → 202). |
 | `GET /v1/vaults/{vault}/manifest` | Current rev, live files (`path`, `hash`, `size`, `rev`), tombstones. |
 | `GET /v1/vaults/{vault}/ops?after=&limit=` | Op-log feed in `seq` order. |
 | `POST /v1/vaults/{vault}/ops` | Batch of ops (max 500). `200` all ok, `409` any conflict, `422` any per-op error. |
@@ -147,9 +174,43 @@ All tool results are JSON text content. Vault-derived data is wrapped with `"unt
 
 Link resolution uses explicit rules only: exact path, `target + ".md"`, path without `.md`, or a unique `.md` basename for slash-free targets. Ambiguous targets are reported as unresolved, never guessed. Adding a tool means adding a schema in `src/mcp/protocol.rs` and an arm/handler in `src/mcp/tools.rs`.
 
+## Deployment (Docker-only)
+
+Every deployment runs in Docker via compose; no bare-metal/systemd service. The image is published to GHCR and deployed by GitHub Actions over SSH through the Cloudflare Tunnel; persistent data lives in a named volume.
+
+```bash
+# local build (requires Docker)
+docker build -t ghcr.io/njfamirm/vault-sync:local .
+# run locally with a bootstrap token (sample placeholders only)
+VAULT_SYNC_MCP_TOKEN=<64-hex-token> docker compose -f compose.yml up -d
+```
+
+Published image: `ghcr.io/njfamirm/vault-sync:latest` and `:${GIT_SHA}` (linux/amd64). Compose service details (`compose.yml`): container `vault-sync`, port `3102` inside the external `proxy` network (aliases `vault-sync.internal`, `vault-sync`; no published ports), named volume `vault_data:/data`, `init: true`, `read_only: true`, `tmpfs /tmp`, `cap_drop: ALL`, `no-new-privileges`, user `1001:1001`, CPU/memory/pids limits, `journald` logging (tag `vault-sync`), `restart: unless-stopped`, healthcheck via `vault-sync healthcheck` (the binary itself; no curl/node in the image).
+
+Environment: `VAULT_SYNC_DATA_DIR=/data`, `VAULT_SYNC_BIND=0.0.0.0:3102`, `VAULT_SYNC_VAULT_ID=main`, `VAULT_SYNC_MCP_TOKEN` → `VAULT_SYNC_BOOTSTRAP_TOKEN`, `VAULT_SYNC_BOOTSTRAP_DEVICE=mcp` (optional `VAULT_SYNC_MAX_BLOB_BYTES`). The bootstrap token is hashed into the devices table at startup; rotating the secret updates the same device row and invalidates the previous token.
+
+### CI/CD (GitHub Actions)
+
+Workflow `.github/workflows/ci.yml`:
+
+1. `check` (PR + push): `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo build`, `docker compose config -q`.
+2. `publish` (push to `main` / manual): build `linux/amd64` image and push `ghcr.io/njfamirm/vault-sync:latest` + `:<sha>` to GHCR with GHA cache.
+3. `docker-smoke`: pulls the exact SHA image, runs it read-only/non-root with a named volume, waits for `healthy`, verifies `/healthz` and HTTP MCP `initialize`/`tools/list`.
+4. `deploy` (push to `main` / manual, after publish+smoke): `DOCKER_HOST=ssh://$deployUser@$deployHost:$sshPort` through a cloudflared `ProxyCommand`, pinned `sshHostKey` from `PRODUCTION_ENV`, forwards GHCR login, pins the image to the commit SHA, runs `docker compose pull && up -d`, waits for healthy, prunes dangling images. Concurrency group `deploy-production`.
+
+GitHub Secrets (names only; values never committed/logged): `DEPLOY_SSH_KEY` (passwordless ed25519 key dedicated to this project), `PRODUCTION_ENV` (deploy host/user/port + pinned SSH host key), `VAULT_SYNC_MCP_TOKEN` (bootstrap/MCP bearer token).
+
+### Cutover from `obsidian-mcp` (not done yet)
+
+`obsidian-mcp` stays running as fallback on `mcp.internal:3102/mcp`; `vault-sync` is reachable at `vault-sync.internal:3102/mcp` until cutover.
+
+1. Populate the vault (initial sync from a device with `vault-sync init/connect/sync` or MCP writes) and verify parity for the tools agents use.
+2. Point clients at `vault-sync.internal:3102/mcp` and soak-test; take a backup of the `vault-sync_vault_data` volume.
+3. Move the `mcp.internal` alias to the `vault-sync` service (compose alias change on the `proxy` network) and remove it from `obsidian-mcp`; only then stop/remove `obsidian-mcp` (keep its data/backup until the new vault is verified).
+
 ## Security and data hygiene
 
-- Per-device random 256-bit tokens (`vs_...`); only the BLAKE3 hash is stored. Revocation is immediate. Tokens are shown once by admin commands, never logged, and saved in `.vault-sync/config.json` with mode `0600`.
+- Per-device random 256-bit tokens (`vs_...`); only the BLAKE3 hash is stored. Revocation is immediate. Tokens are shown once by admin commands, never logged, and saved in `.vault-sync/config.json` with mode `0600`. Deployment bootstrap tokens (`VAULT_SYNC_BOOTSTRAP_TOKEN`) follow the same hash-only rule; raw values live only in GitHub Secrets/container env.
 - Every query is vault-scoped; tests cover cross-vault denials and revoked tokens. Blob storage is scoped per vault.
 - Paths are NFC-normalized, validated against traversal/reserved components, and checked for symlink escapes on the client. Request bodies and batch sizes are bounded (`--max-blob-bytes`, default 64 MiB; 500 ops/batch; 2 MiB JSON batches).
 - **Server-trusted in this MVP**: the server sees plaintext file contents (needed for FTS5 and MCP). Use TLS/reverse proxy and disk encryption; E2EE is deliberately deferred (see roadmap).
@@ -157,7 +218,7 @@ Link resolution uses explicit rules only: exact path, `target + ".md"`, path wit
 
 ## MVP limits and roadmap
 
-Current limits: single-node SQLite, whole-file (not chunked/resumable) blobs, no realtime push (run `sync`/`pull`; no WebSocket/SSE yet), no server-side rename (rename = delete + create with conflict-copy protection), MCP reads text only, FTS normalizes Persian orthography but does not stem or split joined words, no blob GC/retention policy, no E2EE, no quota/rate limiting.
+Current limits: single-node SQLite, whole-file (not chunked/resumable) blobs, no realtime push (run `sync`/`pull`; no WebSocket/SSE yet), no server-side rename (rename = delete + create with conflict-copy protection), MCP reads text only, FTS normalizes Persian orthography but does not stem or split joined words, no blob GC/retention policy, no E2EE, no quota/rate limiting, HTTP MCP is stateless POST-only (no SSE push/session resumability).
 
 Next phases:
 
@@ -175,7 +236,7 @@ cargo test
 cargo build
 ```
 
-Tests: pure engine unit tests (`src/core`), in-process HTTP API tests (`tests/api.rs`, including Persian FTS and legacy-DB reindex migration), end-to-end CLI tests spawning the real server binary (`tests/e2e.rs`, including crash cut points between file apply and state save), MCP stdio tests (`tests/mcp.rs`), and a counting-server test for HEAD/PUT blob deduplication (`tests/blob_upload.rs`).
+Tests: pure engine unit tests (`src/core`), in-process HTTP API tests (`tests/api.rs`, including Persian FTS and legacy-DB reindex migration), end-to-end CLI tests spawning the real server binary (`tests/e2e.rs`, including crash cut points between file apply and state save), MCP stdio tests (`tests/mcp.rs`), HTTP MCP end-to-end tests with bootstrap-token lifecycle and CLI interop (`tests/mcp_http.rs`), and a counting-server test for HEAD/PUT blob deduplication (`tests/blob_upload.rs`).
 
 Layout: `src/core` (pure models, path/hash/link/search helpers, reconciliation engine — no network, no SQLite, no clock), `src/server` (axum API, SQLite, blob store), `src/client` (HTTP client, state/outbox store, sync orchestration, CLI), `src/mcp` (protocol, tool registry, stdio loop).
 

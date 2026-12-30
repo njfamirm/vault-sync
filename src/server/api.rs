@@ -15,8 +15,10 @@ use crate::core::model::{
     ApiError, BlobInfo, HistoryResponse, LinksResponse, Manifest, OpsResponse, PushRequest,
     PushResponse, RestoreRequest, RestoreResponse, SearchResponse, TrashResponse,
 };
+use crate::mcp::{McpHandler, protocol};
 use crate::server::blobs::BlobStore;
 use crate::server::db::{AuthError, AuthInfo, Database, DbError};
+use crate::server::mcp::InternalBackend;
 
 pub const DEFAULT_MAX_OPS_PER_BATCH: usize = 500;
 pub const DEFAULT_MAX_BLOB_BYTES: usize = 64 * 1024 * 1024;
@@ -85,7 +87,7 @@ fn db_err(err: DbError) -> ApiErr {
     }
 }
 
-fn auth(state: &AppState, headers: &HeaderMap, vault_id: &str) -> Result<AuthInfo, ApiErr> {
+fn bearer_token(headers: &HeaderMap) -> Result<&str, ApiErr> {
     let header_value = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -96,13 +98,28 @@ fn auth(state: &AppState, headers: &HeaderMap, vault_id: &str) -> Result<AuthInf
                 "missing bearer token",
             )
         })?;
-    let token = header_value.strip_prefix("Bearer ").ok_or_else(|| {
+    header_value.strip_prefix("Bearer ").ok_or_else(|| {
         ApiErr::new(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
             "missing bearer token",
         )
-    })?;
+    })
+}
+
+fn auth_any(state: &AppState, headers: &HeaderMap) -> Result<AuthInfo, ApiErr> {
+    let token = bearer_token(headers)?;
+    state.db.authenticate_any(token).map_err(|_| {
+        ApiErr::new(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "invalid, revoked, or unknown device token",
+        )
+    })
+}
+
+fn auth(state: &AppState, headers: &HeaderMap, vault_id: &str) -> Result<AuthInfo, ApiErr> {
+    let token = bearer_token(headers)?;
     match state.db.authenticate(token, vault_id) {
         Ok(info) => Ok(info),
         Err(AuthError::Unauthorized) => Err(ApiErr::new(
@@ -120,8 +137,16 @@ fn auth(state: &AppState, headers: &HeaderMap, vault_id: &str) -> Result<AuthInf
 
 pub fn router(state: AppState) -> Router {
     let max_blob_bytes = state.max_blob_bytes;
+    let mcp_body_limit = max_blob_bytes.saturating_add(1024 * 1024);
     Router::new()
         .route("/healthz", get(health))
+        .route(
+            "/mcp",
+            post(mcp_http_post)
+                .get(mcp_http_not_allowed)
+                .delete(mcp_http_not_allowed)
+                .layer(DefaultBodyLimit::max(mcp_body_limit)),
+        )
         .route("/v1/vaults/{vault_id}/manifest", get(get_manifest))
         .route(
             "/v1/vaults/{vault_id}/ops",
@@ -404,5 +429,59 @@ async fn get_links(
     match links {
         Some(links) => Ok(Json(links)),
         None => Err(ApiErr::not_found("file not found")),
+    }
+}
+
+async fn mcp_http_not_allowed() -> (StatusCode, Json<ApiError>) {
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        Json(ApiError {
+            error: "method_not_allowed".to_string(),
+            message:
+                "Streamable HTTP MCP is stateless: use POST /mcp; GET/DELETE are not supported"
+                    .to_string(),
+        }),
+    )
+}
+
+/// Stateless MCP Streamable HTTP endpoint (`POST /mcp`).
+///
+/// Authentication reuses per-device tokens (including a bootstrap device
+/// provisioned from environment). Each request is handled independently and
+/// answered with `application/json`; notifications return HTTP 202 with an
+/// empty body as required by the MCP Streamable HTTP transport.
+async fn mcp_http_post(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let auth = match auth_any(&state, &headers) {
+        Ok(auth) => auth,
+        Err(err) => return err.into_response(),
+    };
+    let message: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(message) => message,
+        Err(err) => {
+            let response = protocol::error_response(None, -32700, &format!("Parse error: {err}"));
+            return (StatusCode::BAD_REQUEST, Json(response)).into_response();
+        }
+    };
+    let vault_id = auth.vault_id.clone();
+    let backend = InternalBackend::new(
+        state.db.clone(),
+        state.blobs.clone(),
+        auth.vault_id,
+        auth.device_id,
+        state.max_blob_bytes,
+    );
+    let handler = McpHandler::new(backend, vault_id);
+    let response = match tokio::task::spawn_blocking(move || handler.handle_message(&message)).await
+    {
+        Ok(response) => response,
+        Err(err) => {
+            eprintln!("vault-sync internal error (mcp task): {err}");
+            let response = protocol::error_response(None, -32603, "Internal error");
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(response)).into_response();
+        }
+    };
+    match response {
+        Some(response) => (StatusCode::OK, Json(response)).into_response(),
+        None => StatusCode::ACCEPTED.into_response(),
     }
 }

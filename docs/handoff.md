@@ -4,7 +4,7 @@
 
 MVP phase 1 is implemented, verified locally (`fmt`, `clippy -D warnings`, `test`, `build`), and pushed to the public repository. No deployment was done.
 
-Working tree: review-hardening changes are on branch `fix/review-hardening` (PR open against `main`, not merged). CI workflow is in `.github/workflows/ci.yml` (fmt, clippy, test, build; no secrets).
+`fix/review-hardening` was merged to `main` via PR #1 (merge commit `c74bb9e`). Deployment work is on branch `feat/docker-http-mcp-deploy`: native Streamable HTTP MCP (`POST /mcp`), Dockerfile/compose, CI/CD (publish + docker-smoke + SSH deploy), bootstrap env token, and server deployment to `vault-sync.internal:3102` (container `vault-sync`, volume `vault-sync_vault_data`) alongside the untouched `obsidian-mcp` fallback.
 
 ## What exists
 
@@ -14,11 +14,23 @@ Working tree: review-hardening changes are on branch `fix/review-hardening` (PR 
 - Tests: core unit (reconcile modes/conflicts/path/time/links/search/Persian normalization), API integration (incl. Persian FTS + legacy raw-index reindex migration), CLI e2e (two-device conflict/trash/history/restore, symlink + reserved ignores, offline outbox, push/pull modes, crash replay idempotency, crash cut points between file apply and state save, tenant isolation, revocation), MCP stdio e2e, counting-server HEAD/PUT blob dedupe test (`tests/blob_upload.rs`).
 - Review hardening (this branch): verified HEAD-before-PUT was already implemented and added request-counting tests + docs; moved vault-file atomic temp staging from target folders into `.vault-sync/tmp/` (fixes crash leftover being scanned/synced) with cut-point crash tests; added Persian FTS normalization + forward-only `user_version=2` reindex (ADR-0002, ADR-0003).
 
-## Review items status (branch `fix/review-hardening`)
+## Deployment status (branch `feat/docker-http-mcp-deploy`)
+
+- HTTP MCP: `POST /mcp` (stateless Streamable HTTP, Bearer device/bootstrap token; `VaultBackend` shared with stdio) + e2e tests (`tests/mcp_http.rs`), ADR-0004.
+- Docker: multi-stage `Dockerfile` (debian slim runtime, uid 1001, `vault-sync healthcheck`), `compose.yml` (image `ghcr.io/njfamirm/vault-sync:${VAULT_SYNC_IMAGE_TAG:-latest}`, container `vault-sync`, `init`, read-only, cap_drop, tmpfs, limits, journald, volume `vault_data:/data`, external `proxy` aliases `vault-sync.internal`/`vault-sync`, port 3102, no published ports).
+- CI/CD: `.github/workflows/ci.yml` jobs `check` → `publish` (GHCR latest+sha) → `docker-smoke` → `deploy` (SSH via cloudflared, pinned host key, compose pull/up, waits healthy).
+- GitHub Secrets set (names only): `DEPLOY_SSH_KEY` (new project ed25519 key; public key appended to server root `authorized_keys`), `PRODUCTION_ENV` (deploy coords + pinned sshHostKey reused from obsidian-mcp production env), `VAULT_SYNC_MCP_TOKEN`.
+- Cutover still pending: data migration/initial sync, full obsidian-mcp tool parity, switch `mcp.internal` alias to vault-sync, soak test, then stop/remove obsidian-mcp. `obsidian-mcp` was not modified or stopped.
+
+## Review items status (merged in PR #1)
 
 1. Blob HEAD-before-PUT: already correct in CLI `push_outbox` and MCP `ensure_blob`; now locked by `tests/blob_upload.rs` and documented.
 2. Atomic state + crash cut points: state/config/outbox were already temp+fsync+rename; vault-file temp staging moved to `.vault-sync/tmp/` and leftover cleanup added; cut-point tests added.
 3. Persian FTS normalization: implemented in `src/core/text.rs` + `src/core/search.rs`, indexed/query normalized, legacy DB reindexed via `user_version=2`; README + ADR-0002 + API tests added.
+
+## Deployment verification log
+
+- Filled after the deploy workflow run on `main`: see final handoff entry / PR comments (container health, volume, HTTP MCP initialize/tools/list, logs, network alias).
 
 ## Next steps (phase 2+)
 

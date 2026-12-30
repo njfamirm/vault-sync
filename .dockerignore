@@ -1,0 +1,17 @@
+target/
+.git/
+.github/
+docs/
+tests/
+.vault-sync/
+.trash/
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+*.token
+*.pem
+*.key
+.DS_Store

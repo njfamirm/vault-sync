@@ -4,15 +4,16 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  rust:
+  check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -25,3 +26,164 @@ jobs:
         run: cargo test
       - name: Build
         run: cargo build
+      - name: Validate compose file
+        run: VAULT_SYNC_MCP_TOKEN=compose-config-only docker compose -f compose.yml config -q
+
+  # Build the image in CI and push it to GHCR; the server only pulls it.
+  publish:
+    needs: check
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository }}:latest
+            ghcr.io/${{ github.repository }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # Pull the freshly built image on a runner and verify Dockerfile, healthcheck
+  # (no curl/node inside the image), read-only rootfs and HTTP MCP before deploy.
+  docker-smoke:
+    needs: publish
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Smoke test container health and HTTP MCP
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}:${{ github.sha }}
+        run: |
+          set -euo pipefail
+          docker pull "$IMAGE"
+          NAME="vault-sync-smoke-${GITHUB_RUN_ID}"
+          VOL="vault-sync-smoke-${GITHUB_RUN_ID}"
+          TOKEN="$(openssl rand -hex 32)"
+          cleanup() {
+            docker rm -f "$NAME" >/dev/null 2>&1 || true
+            docker volume rm "$VOL" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          docker volume create "$VOL" >/dev/null
+          docker run -d --name "$NAME" \
+            --read-only --tmpfs /tmp:rw,nosuid,size=64m \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            -v "$VOL:/data" -p 127.0.0.1:3102:3102 \
+            -e VAULT_SYNC_DATA_DIR=/data \
+            -e VAULT_SYNC_BIND=0.0.0.0:3102 \
+            -e VAULT_SYNC_VAULT_ID=main \
+            -e VAULT_SYNC_BOOTSTRAP_TOKEN="$TOKEN" \
+            -e VAULT_SYNC_BOOTSTRAP_DEVICE=mcp \
+            "$IMAGE" >/dev/null
+          status="starting"
+          for _ in $(seq 1 40); do
+            status="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$NAME" 2>/dev/null || echo missing)"
+            if [ "$status" = "healthy" ] || [ "$status" = "unhealthy" ] || [ "$status" = "none" ]; then
+              break
+            fi
+            sleep 2
+          done
+          echo "container health: $status"
+          if [ "$status" != "healthy" ]; then
+            docker logs "$NAME" || true
+            exit 1
+          fi
+          curl -fsS http://127.0.0.1:3102/healthz | grep -q '"status":"ok"'
+          curl -fsS -X POST http://127.0.0.1:3102/mcp \
+            -H "Authorization: Bearer $TOKEN" \
+            -H 'Content-Type: application/json' \
+            -H 'Accept: application/json, text/event-stream' \
+            -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smoke","version":"1"}}}' \
+            | grep -q '"name":"vault-sync"'
+          curl -fsS -X POST http://127.0.0.1:3102/mcp \
+            -H "Authorization: Bearer $TOKEN" \
+            -H 'Content-Type: application/json' \
+            -d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+            | grep -q 'write_note'
+          echo "smoke ok: container healthy, healthz and HTTP MCP initialize/tools/list verified"
+
+  # Deploy like obsidian-mcp: compose runs on the runner against the server's
+  # Docker (DOCKER_HOST=ssh://...). The tunnel is carried by cloudflared and the
+  # host key is pinned from PRODUCTION_ENV. Secrets: DEPLOY_SSH_KEY,
+  # PRODUCTION_ENV, VAULT_SYNC_MCP_TOKEN. The GHCR login is forwarded per pull.
+  deploy:
+    needs: [publish, docker-smoke]
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: read
+    env:
+      PRODUCTION_ENV: ${{ secrets.PRODUCTION_ENV }}
+      DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+      VAULT_SYNC_MCP_TOKEN: ${{ secrets.VAULT_SYNC_MCP_TOKEN }}
+      GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Deploy over SSH (Docker + compose on the server)
+        run: |
+          set -euo pipefail
+          if [ -z "$PRODUCTION_ENV" ] || [ -z "$DEPLOY_SSH_KEY" ] || [ -z "$VAULT_SYNC_MCP_TOKEN" ]; then
+            echo "missing deploy secrets: DEPLOY_SSH_KEY, PRODUCTION_ENV, VAULT_SYNC_MCP_TOKEN are required" >&2
+            exit 1
+          fi
+          umask 077
+          cleanup() { rm -f /tmp/production.env ~/.ssh/id_deploy; }
+          trap cleanup EXIT
+          printf '%s\n' "$PRODUCTION_ENV" > /tmp/production.env
+          set -a; . /tmp/production.env; set +a
+          export sshPort="${sshPort:-22}"
+          export DOCKER_HOST="ssh://${deployUser}@${deployHost}:${sshPort}"
+          export COMPOSE_PROGRESS=plain
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/id_deploy && chmod 600 ~/.ssh/id_deploy
+          printf 'Host %s\n  Port %s\n  IdentityFile ~/.ssh/id_deploy\n  IdentitiesOnly yes\n' "$deployHost" "$sshPort" > ~/.ssh/config
+          if [ -n "${sshHostKey:-}" ]; then
+            mkdir -p "$HOME/.local/bin"
+            curl -fsSL -o "$HOME/.local/bin/cloudflared" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+            chmod +x "$HOME/.local/bin/cloudflared"
+            printf '  ProxyCommand %s/.local/bin/cloudflared access ssh --hostname %%h\n' "$HOME" >> ~/.ssh/config
+            printf '%s %s\n' "$deployHost" "$sshHostKey" >> ~/.ssh/known_hosts
+          else
+            ssh-keyscan -p "$sshPort" "$deployHost" >> ~/.ssh/known_hosts
+          fi
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          export VAULT_SYNC_IMAGE_TAG="$GITHUB_SHA"
+          docker compose -f compose.yml pull
+          docker compose -f compose.yml up --detach --remove-orphans
+          docker compose -f compose.yml ps
+          status="starting"
+          for _ in $(seq 1 30); do
+            status="$(docker inspect --format '{{.State.Health.Status}}' vault-sync 2>/dev/null || echo missing)"
+            if [ "$status" = "healthy" ] || [ "$status" = "unhealthy" ]; then
+              break
+            fi
+            sleep 2
+          done
+          echo "vault-sync health after deploy: $status"
+          [ "$status" = "healthy" ]
+          docker image prune -f
