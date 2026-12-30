@@ -1,0 +1,28 @@
+[package]
+name = "vault-sync"
+version = "0.1.0"
+edition = "2024"
+description = "Single-binary file sync hub (SQLite + content-addressed blobs) with a native MCP server"
+license = "MIT"
+repository = "https://github.com/njfamirm/vault-sync"
+readme = "README.md"
+publish = false
+
+[dependencies]
+axum = "0.8"
+blake3 = "1.8.9"
+clap = { version = "4.6.10", features = ["derive"] }
+rand = "0.8"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.158"
+thiserror = "2.0.27"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+unicode-normalization = "0.1.26"
+ureq = { version = "2", features = ["json"] }
+uuid = { version = "1.30.0", features = ["v4"] }
+
+[dev-dependencies]
+http-body-util = "0.1.5"
+tempfile = "3.27.0"
+tower = { version = "0.5", features = ["util"] }

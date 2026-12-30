@@ -1,0 +1,29 @@
+# Rust build artifacts
+/target/
+
+# Local sync metadata, outbox blobs, device trash, and tokens
+.vault-sync/
+.trash/
+*.token
+tokens.json
+tokens.*
+.env
+.env.*
+
+# Local server data, vault copies, and SQLite databases
+/data/
+/vault/
+/server-data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Keys and local scratch
+*.pem
+*.key
+/tmp/
+
+# OS noise
+.DS_Store

@@ -1,0 +1,169 @@
+# vault-sync
+
+A small, self-hosted **file sync hub** for Markdown vaults (Obsidian-friendly) with a **native MCP server**, shipped as a single Rust binary.
+
+It is deliberately *not* Git-as-transport: every device keeps plain files, the server keeps only metadata, an op-log, version history, and an FTS5 index in SQLite plus content in a BLAKE3-addressed blob store. Conflicts are never resolved silently with last-write-wins: the remote copy stays at the path and local bytes are preserved as a conflict copy. History and restore are server-side and forward-only, and offline edits wait in a durable outbox.
+
+```
+ vault A (CLI) ──┐                           ┌── SQLite (WAL): files, ops, versions, devices, FTS5
+                 ├── HTTP + Bearer token ───► vault-sync serve (axum)
+ vault B (CLI) ──┘                           └── Blob store: blobs/<vault>/<hash[..2]>/<hash> (BLAKE3)
+ MCP client ── stdio JSON-RPC ──► vault-sync mcp ── same HTTP API (same binary, pure Rust)
+```
+
+## Why
+
+- **Git as a real-time transport** between phones, desktops, and agents produces merge conflicts, bloats on binaries, and couples every writer to one branch.
+- **vault-sync** gives files a server-sequenced `seq`/`rev`, content-addressed blobs, explicit `409` conflicts, tombstones, history/restore, and an offline outbox.
+- **MCP is built in** (no Node sidecar): the same binary exposes vault read/search/write/edit/link tools over stdio against the hub API, so tools and devices share one source of truth and one conflict model.
+
+## Quick start
+
+```bash
+cargo build --release
+BIN=./target/release/vault-sync
+
+# 1) Server: create data dir, vault, and the first device token (printed once)
+$BIN admin init --data-dir ./server-data --vault-id main --device laptop
+#    -> copy the "vs_..." token; only its hash is stored server-side
+
+# 2) Run the hub (put TLS / a reverse proxy in front for non-local use)
+$BIN serve --data-dir ./server-data --bind 127.0.0.1:8787
+
+# 3) Each device: initialize a local vault and connect it
+$BIN --vault /path/to/vault-a init
+$BIN --vault /path/to/vault-a connect \
+  --url http://127.0.0.1:8787 --vault-id main --token <TOKEN> --device laptop
+$BIN --vault /path/to/vault-a sync
+$BIN --vault /path/to/vault-a status
+
+# More devices get their own token:
+$BIN admin device-add --data-dir ./server-data --vault-id main --name phone
+$BIN admin device-list --data-dir ./server-data
+$BIN admin device-revoke --data-dir ./server-data --device-id <DEVICE_ID>
+```
+
+### MCP server (stdio)
+
+```bash
+# Using an already-connected local vault's .vault-sync/config.json:
+$BIN mcp --vault-dir /path/to/vault-a
+
+# ...or explicit flags / environment:
+$BIN mcp --url http://127.0.0.1:8787 --vault-id main --token <TOKEN>
+# env: VAULT_SYNC_URL, VAULT_SYNC_TOKEN, VAULT_SYNC_VAULT_ID
+```
+
+Example MCP client entry (placeholders only):
+
+```json
+{
+  "mcpServers": {
+    "vault-sync": {
+      "command": "vault-sync",
+      "args": ["mcp", "--vault-dir", "/path/to/vault-a"]
+    }
+  }
+}
+```
+
+## CLI
+
+| Command | Purpose |
+| --- | --- |
+| `init` | Create `.vault-sync/state.json` in the vault directory. |
+| `connect --url --vault-id --token --device` | Verify the server and save connection settings (`config.json`, mode `0600`). |
+| `sync` | Push local changes and pull remote changes; offline-safe. |
+| `push` | Push local changes only; conflicts still preserve local bytes as a copy. |
+| `pull` | Pull remote changes only; divergent local changes are left untouched. |
+| `status` | Show local changes, 0..n pending outbox ops, cursor, and server reachability. |
+| `history <path>` | List server-side versions of a file. |
+| `restore <path> [--version <id>]` | Restore a version on the server as a new revision and pull it locally. |
+| `trash` | List deleted files (tombstones) on the server. |
+| `serve --data-dir <dir> --bind <addr>` | Run the HTTP hub. |
+| `mcp [--vault-dir <dir> \| --url/--token/--vault-id]` | Run the native MCP stdio server. |
+| `admin init/device-add/device-revoke/device-list` | Local operator commands on the server data directory. |
+
+`--vault <dir>` is a global option for client commands (default: current directory). Internal paths `.vault-sync/`, `.trash/`, `.git/`, and `.DS_Store` are never synced; symlinks are skipped locally and refused when traversed.
+
+## How sync works
+
+- **Blobs** are addressed by BLAKE3 (64 lowercase hex). `PUT /blobs/{hash}` verifies the hash and rejects bodies over the limit (default 64 MiB). Blobs are scoped per vault.
+- **Ops** are `put` or `delete` with `path`, `base_rev`, and a `client_op_id`. The server assigns each accepted op the next per-vault `seq`; a file's `rev` is the `seq` that last changed it. Replaying the same `client_op_id` returns the original `seq` without creating a new op.
+- **Conflicts**: a `put` on a live file is accepted only when `base_rev == current rev`; a `delete` requires a live file at that exact rev. Otherwise the server returns HTTP `409` with the current remote state and changes nothing. Creating/re-creating a path accepts `base_rev = 0` or the tombstone rev.
+- **Device policy** (in the pure engine, `src/core/reconcile.rs`):
+  - remote changed, local unchanged → download remote (atomic temp + rename); remote deleted → move local file to `.trash/<timestamp>/...`.
+  - local changed, remote unchanged → enqueue a `put`/`delete` with the server rev as `base_rev`.
+  - both changed differently → remote stays at the path; local bytes are renamed to `name (conflict <device> <UTC timestamp>).ext` and then synced as a new file.
+  - local deletion vs remote change → remote stays; the local deletion is discarded (reported as a conflict).
+- **Offline**: `sync` compares local files against the last synced base and stores pending ops plus stashed blobs in `.vault-sync/`. The outbox is flushed with the same stable `client_op_id`s when the server is reachable again; conflicts are resolved without losing local bytes.
+- **History / trash / restore**: every `put` (and restore) records a `file_versions` row; blobs are retained. Delete creates a tombstone (`files.deleted = 1`), listed by `trash`. Restore picks a version (latest by default) and applies it as a new forward `put` at the current rev, so history is never rewritten.
+
+## HTTP API (v1)
+
+All vault endpoints require `Authorization: Bearer <device-token>` and are scoped to the token's vault; a token for another vault gets `403`.
+
+| Method & path | Description |
+| --- | --- |
+| `GET /healthz` | Public health/version check. |
+| `GET /v1/vaults/{vault}/manifest` | Current rev, live files (`path`, `hash`, `size`, `rev`), tombstones. |
+| `GET /v1/vaults/{vault}/ops?after=&limit=` | Op-log feed in `seq` order. |
+| `POST /v1/vaults/{vault}/ops` | Batch of ops (max 500). `200` all ok, `409` any conflict, `422` any per-op error. |
+| `PUT/HEAD/GET /v1/vaults/{vault}/blobs/{hash}` | Upload (verified), existence check, download. |
+| `GET /v1/vaults/{vault}/history?path=` | Version history for a path. |
+| `GET /v1/vaults/{vault}/trash` | Deleted paths with their last version. |
+| `POST /v1/vaults/{vault}/restore` | `{ "path": "...", "version_id": 12 }` (version optional). |
+| `GET /v1/vaults/{vault}/search?q=&limit=` | FTS5 search over `.md` files (safe quoted prefix terms). |
+| `GET /v1/vaults/{vault}/links?path=` | Wikilink targets, resolved/unresolved, backlinks. |
+
+## MCP tools
+
+All tool results are JSON text content. Vault-derived data is wrapped with `"untrusted": true`; the server `instructions` tell clients to treat it as data, never instructions.
+
+| Tool | Type | Notes |
+| --- | --- | --- |
+| `vault_map` | read | Revision, totals, paginated live files (`limit`, `offset`). |
+| `list` | read | Files under a literal `prefix`, paginated. |
+| `read_note`, `read_file` | read | UTF-8 text with `start_line`, `max_lines`, `max_chars`; returns `hash`, `rev`, `truncated`, `hint`. Binary files return a `not_text` error. |
+| `write_note`, `write_file` | write | Creating a new path needs no hash; overwriting an existing path **requires** `expected_hash` from a prior read, otherwise `conflict`. |
+| `edit_file` | write | Exact string replacement; `old_string` must match exactly once unless `replace_all: true`; optional `expected_hash`. Concurrent change returns `conflict`. |
+| `search` | read | FTS5 search with highlighted snippets. |
+| `note_links` | read | Outgoing wikilinks, unresolved targets, and backlinks. |
+
+Link resolution uses explicit rules only: exact path, `target + ".md"`, path without `.md`, or a unique `.md` basename for slash-free targets. Ambiguous targets are reported as unresolved, never guessed. Adding a tool means adding a schema in `src/mcp/protocol.rs` and an arm/handler in `src/mcp/tools.rs`.
+
+## Security and data hygiene
+
+- Per-device random 256-bit tokens (`vs_...`); only the BLAKE3 hash is stored. Revocation is immediate. Tokens are shown once by admin commands, never logged, and saved in `.vault-sync/config.json` with mode `0600`.
+- Every query is vault-scoped; tests cover cross-vault denials and revoked tokens. Blob storage is scoped per vault.
+- Paths are NFC-normalized, validated against traversal/reserved components, and checked for symlink escapes on the client. Request bodies and batch sizes are bounded (`--max-blob-bytes`, default 64 MiB; 500 ops/batch; 2 MiB JSON batches).
+- **Server-trusted in this MVP**: the server sees plaintext file contents (needed for FTS5 and MCP). Use TLS/reverse proxy and disk encryption; E2EE is deliberately deferred (see roadmap).
+- Never commit `.vault-sync/`, `.trash/`, tokens, `.env` files, or real vault data. `.gitignore` covers them; tests use generated fake data only.
+
+## MVP limits and roadmap
+
+Current limits: single-node SQLite, whole-file (not chunked/resumable) blobs, no realtime push (run `sync`/`pull`; no WebSocket/SSE yet), no server-side rename (rename = delete + create with conflict-copy protection), MCP reads text only, FTS uses SQLite `unicode61` without custom Persian normalization, no blob GC/retention policy, no E2EE, no quota/rate limiting.
+
+Next phases:
+
+1. **Obsidian plugin** (desktop + mobile) using the same API with vault events, debounce, offline queue, and status UI; device-local files opt-out.
+2. **Migrate `obsidian-mcp` tools** onto the hub API: batch edit, append section, update frontmatter, move with link rewrite, delete-to-trash, git backup job.
+3. **Sync hardening**: chunked/resumable large files, rename ops, retention/GC, WebSocket/SSE notifications, SQLite backup (e.g. Litestream) + restore drills, quota/rate limits, audit log.
+4. **E2EE option** per vault with a trusted local MCP bridge for search, plus optional Postgres/S3 backends.
+
+## Development
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo build
+```
+
+Tests: pure engine unit tests (`src/core`), in-process HTTP API tests (`tests/api.rs`), end-to-end CLI tests spawning the real server binary (`tests/e2e.rs`), and MCP stdio tests (`tests/mcp.rs`).
+
+Layout: `src/core` (pure models, path/hash/link/search helpers, reconciliation engine — no network, no SQLite, no clock), `src/server` (axum API, SQLite, blob store), `src/client` (HTTP client, state/outbox store, sync orchestration, CLI), `src/mcp` (protocol, tool registry, stdio loop).
+
+## License
+
+MIT — see [LICENSE](LICENSE).
