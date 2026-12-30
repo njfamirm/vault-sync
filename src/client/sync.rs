@@ -5,8 +5,8 @@ use uuid::Uuid;
 
 use crate::client::http::ApiClient;
 use crate::client::store::{
-    Config, cleanup_outbox_blobs, load_config, load_state, move_to_conflict, move_to_trash,
-    outbox_blob_path, read_local_bytes, save_state, scan_local, stash_outbox_bytes,
+    Config, cleanup_outbox_blobs, cleanup_tmp_dir, load_config, load_state, move_to_conflict,
+    move_to_trash, outbox_blob_path, read_local_bytes, save_state, scan_local, stash_outbox_bytes,
     write_local_atomic,
 };
 use crate::clock::unix_now;
@@ -33,6 +33,9 @@ pub struct SyncReport {
 }
 
 pub fn run_sync(root: &Path, mode: SyncMode) -> AppResult<SyncReport> {
+    // Remove staging temp files left behind by an interrupted earlier sync.
+    // They live under `.vault-sync/tmp` and are never scanned as vault files.
+    let _ = cleanup_tmp_dir(root);
     let config = load_config(root)?;
     let mut state = load_state(root)?;
     let api = ApiClient::new(&config.url, &config.vault_id, &config.token);

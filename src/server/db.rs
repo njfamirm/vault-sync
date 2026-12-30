@@ -16,6 +16,7 @@ use crate::core::model::{
 };
 use crate::core::path::{is_valid_vault_id, validate_user_path};
 use crate::core::search::{build_fts_query, title_from_path};
+use crate::core::text::normalize_persian;
 use crate::server::blobs::BlobStore;
 
 pub const MAX_CLIENT_OP_ID_LEN: usize = 128;
@@ -186,6 +187,12 @@ CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
 );
 "#;
 
+/// `PRAGMA user_version` of the database layout/index format.
+/// Version 1 (implicit, never set) was the initial raw FTS index.
+/// Version 2 indexes Persian-normalized text; opening an older database
+/// rebuilds `notes_fts` from live `.md` blobs in one transaction.
+const SCHEMA_VERSION: i64 = 2;
+
 pub struct Database {
     conn: Mutex<Connection>,
 }
@@ -193,12 +200,21 @@ pub struct Database {
 impl Database {
     pub fn open(data_dir: &Path) -> Result<Self, DbError> {
         std::fs::create_dir_all(data_dir)?;
-        let conn = Connection::open(data_dir.join("vault.db"))?;
+        let mut conn = Connection::open(data_dir.join("vault.db"))?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version > SCHEMA_VERSION {
+            return Err(DbError::Invalid(format!(
+                "database schema version {version} is newer than supported version {SCHEMA_VERSION}"
+            )));
+        }
         conn.execute_batch(SCHEMA)?;
+        if version < SCHEMA_VERSION {
+            rebuild_fts(&mut conn, data_dir)?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -764,6 +780,56 @@ fn next_seq(tx: &Transaction<'_>, vault_id: &str) -> Result<u64, DbError> {
     Ok(seq as u64)
 }
 
+fn insert_fts_row(
+    tx: &Transaction<'_>,
+    vault_id: &str,
+    path: &str,
+    text: &str,
+) -> Result<(), DbError> {
+    let title = normalize_persian(&title_from_path(path));
+    let body = normalize_persian(text);
+    tx.execute(
+        "INSERT INTO notes_fts (vault_id, path, title, body) VALUES (?1, ?2, ?3, ?4)",
+        params![vault_id, path, title, body],
+    )?;
+    Ok(())
+}
+
+/// Rebuild `notes_fts` from live `.md` blobs using normalized Persian text.
+/// Runs inside one immediate transaction together with the `user_version`
+/// bump, so a crash leaves the old index/version and the migration reruns.
+fn rebuild_fts(conn: &mut Connection, data_dir: &Path) -> Result<(), DbError> {
+    let blobs = BlobStore::new(data_dir)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute("DELETE FROM notes_fts", [])?;
+    let rows: Vec<(String, String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT vault_id, path, blob_hash FROM files
+             WHERE deleted = 0 AND blob_hash IS NOT NULL
+             ORDER BY vault_id, path",
+        )?;
+        let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        mapped.collect::<Result<Vec<_>, _>>()?
+    };
+    for (vault_id, path, blob_hash) in rows {
+        if !path.ends_with(".md") {
+            continue;
+        }
+        // A missing or non-UTF-8 blob cannot be indexed; the file row itself
+        // is left untouched so it can be repaired/re-uploaded separately.
+        let Ok(bytes) = blobs.read(&vault_id, &blob_hash) else {
+            continue;
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        insert_fts_row(&tx, &vault_id, &path, &text)?;
+    }
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn update_fts_for_put(
     tx: &Transaction<'_>,
     vault_id: &str,
@@ -785,10 +851,7 @@ fn update_fts_for_put(
     let Ok(text) = String::from_utf8(bytes) else {
         return Ok(());
     };
-    tx.execute(
-        "INSERT INTO notes_fts (vault_id, path, title, body) VALUES (?1, ?2, ?3, ?4)",
-        params![vault_id, path, title_from_path(path), text],
-    )?;
+    insert_fts_row(tx, vault_id, path, &text)?;
     Ok(())
 }
 

@@ -25,3 +25,14 @@
 15. Overwriting an existing file requires `expected_hash` equal to the current server hash; missing/stale hash → `conflict` with current details. Creating a new path needs no hash. `edit_file` matches exactly once unless `replace_all=true`; concurrent server change → `conflict`.
 16. Tool errors are MCP tool results with `isError: true` and a JSON envelope `{error: {code, message, details?}}`. Unknown tool/method are JSON-RPC errors (-32602 / -32601).
 17. Wikilinks resolve by explicit rules only (exact path, `+ ".md"`, path without `.md`, unique `.md` basename for slash-free targets); ambiguous targets remain unresolved.
+
+## Blob transfer and crash safety
+
+18. Clients always `HEAD /blobs/{hash}` before `PUT`; existing blobs (renames, duplicate files, fresh devices, partial-upload resume, MCP duplicate content) are not re-uploaded. Server `PUT` remains idempotent.
+19. Local state (`state.json`, `config.json`, outbox blobs) and vault files are written with temp file + fsync + rename. Vault-file temp staging lives in `.vault-sync/tmp/` (never scanned/synced) and leftovers are cleaned at the start of sync.
+20. State is saved once per sync round after atomic file applies; crash cut points between file apply and state save, or between blob uploads and op push, must be replay-safe via reconcile convergence, stable `client_op_id` idempotency, and HEAD-before-PUT. No cut point may lose vault bytes or corrupt state.
+
+## Search normalization
+
+21. `normalize_persian` is applied identically at index time and query time: Arabic/Persian letter folding (`ي/ى/ی`, `ك/ک`, `ة/ۀ/ه`, `آ/أ/إ/ٱ/ا`), diacritics/tatweel removal, ZWNJ/ZWJ/zero-width removal (joining), digit folding to ASCII, whitespace collapse.
+22. Bare multi-word queries (up to 5 words) OR adjacent-merged spellings so spaced and joined spellings match; quoted phrases are exact ordered phrases. A spaced-only compound note is not matched by a single joined query (documented limit). FTS format is `PRAGMA user_version = 2`; older DBs are reindexed from live `.md` blobs inside one transaction on open, skipping missing/non-UTF-8 blobs.

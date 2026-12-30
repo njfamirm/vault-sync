@@ -880,3 +880,250 @@ fn alpha_token_for_test(server: &Server, data_dir: &Path) -> String {
     let _ = server;
     token
 }
+
+#[test]
+fn crash_cut_points_between_file_apply_and_state_save_converge_without_loss() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("server");
+    let token_a = token_from_output(&ok(&[
+        "admin",
+        "init",
+        "--data-dir",
+        data_dir.to_str().unwrap(),
+        "--vault-id",
+        "main",
+        "--device",
+        "laptop",
+    ]));
+    let token_b = token_from_output(&ok(&[
+        "admin",
+        "device-add",
+        "--data-dir",
+        data_dir.to_str().unwrap(),
+        "--vault-id",
+        "main",
+        "--name",
+        "desktop",
+    ]));
+    let mut server = Server::start(&data_dir, None);
+    let vault_a = tmp.path().join("vault-a");
+    let vault_b = tmp.path().join("vault-b");
+    init_connect(&vault_a, &server.url, &token_a, "main", "laptop");
+    init_connect(&vault_b, &server.url, &token_b, "main", "desktop");
+
+    let state_path_a = vault_a.join(".vault-sync/state.json");
+    let snapshot_state = |vault: &Path| fs::read(vault.join(".vault-sync/state.json")).unwrap();
+    let restore_state = |vault: &Path, bytes: &[u8]| {
+        fs::write(vault.join(".vault-sync/state.json"), bytes).unwrap()
+    };
+
+    // --- Cut 1: remote downloads partially applied / fully applied, state stale.
+    fs::write(vault_a.join("p1.md"), "base p1\n").unwrap();
+    fs::write(vault_a.join("p2.md"), "base p2\n").unwrap();
+    vault_ok(&vault_a, &["sync"]);
+    vault_ok(&vault_b, &["sync"]);
+    fs::write(vault_b.join("p1.md"), "remote p1\n").unwrap();
+    fs::write(vault_b.join("p2.md"), "remote p2\n").unwrap();
+    vault_ok(&vault_b, &["sync"]);
+    let rev_before = manifest(&server.url, &token_a, "main")["rev"]
+        .as_u64()
+        .unwrap();
+
+    // As if the process died after writing p1.md but before p2.md and state.
+    fs::write(vault_a.join("p1.md"), "remote p1\n").unwrap();
+    let out = vault_ok(&vault_a, &["sync"]);
+    assert!(out.contains("pushed 0 ops"), "{out}");
+    assert!(out.contains("pulled 1 files"), "{out}");
+    assert!(out.contains("conflicts 0"), "{out}");
+    assert_eq!(
+        fs::read_to_string(vault_a.join("p1.md")).unwrap(),
+        "remote p1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(vault_a.join("p2.md")).unwrap(),
+        "remote p2\n"
+    );
+    assert_eq!(
+        manifest(&server.url, &token_a, "main")["rev"]
+            .as_u64()
+            .unwrap(),
+        rev_before
+    );
+
+    // Both files written locally, crash before state.json rename.
+    fs::write(vault_b.join("p1.md"), "remote p1b\n").unwrap();
+    fs::write(vault_b.join("p2.md"), "remote p2b\n").unwrap();
+    vault_ok(&vault_b, &["sync"]);
+    let rev_before = manifest(&server.url, &token_a, "main")["rev"]
+        .as_u64()
+        .unwrap();
+    let old_state = snapshot_state(&vault_a);
+    vault_ok(&vault_a, &["sync"]);
+    assert_eq!(
+        fs::read_to_string(vault_a.join("p1.md")).unwrap(),
+        "remote p1b\n"
+    );
+    assert_eq!(
+        fs::read_to_string(vault_a.join("p2.md")).unwrap(),
+        "remote p2b\n"
+    );
+    restore_state(&vault_a, &old_state);
+    let out = vault_ok(&vault_a, &["sync"]);
+    assert!(out.contains("pushed 0 ops"), "{out}");
+    assert!(out.contains("pulled 0 files"), "{out}");
+    assert!(out.contains("conflicts 0"), "{out}");
+    assert_eq!(
+        fs::read_to_string(vault_a.join("p1.md")).unwrap(),
+        "remote p1b\n"
+    );
+    assert_eq!(
+        fs::read_to_string(vault_a.join("p2.md")).unwrap(),
+        "remote p2b\n"
+    );
+    assert_eq!(
+        manifest(&server.url, &token_a, "main")["rev"]
+            .as_u64()
+            .unwrap(),
+        rev_before
+    );
+
+    // --- Cut 2: conflict copy moved + remote written + conflict copy uploaded,
+    // crash before state.json rename (old state restored).
+    fs::write(vault_a.join("shared.md"), "base shared\n").unwrap();
+    vault_ok(&vault_a, &["sync"]);
+    vault_ok(&vault_b, &["sync"]);
+    fs::write(vault_a.join("shared.md"), "A local edit\n").unwrap();
+    fs::write(vault_b.join("shared.md"), "B remote edit\n").unwrap();
+    vault_ok(&vault_b, &["sync"]);
+    let old_state = snapshot_state(&vault_a);
+    let out = vault_ok(&vault_a, &["sync"]);
+    assert!(out.contains("both sides changed"), "{out}");
+    assert_eq!(
+        fs::read_to_string(vault_a.join("shared.md")).unwrap(),
+        "B remote edit\n"
+    );
+    let conflict_path = find_conflict_file(&vault_a, "laptop");
+    let conflict_name = conflict_path
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(
+        fs::read_to_string(&conflict_path).unwrap(),
+        "A local edit\n"
+    );
+    let server_before = manifest(&server.url, &token_a, "main");
+    let rev_before = server_before["rev"].as_u64().unwrap();
+    let paths_before = manifest_paths(&server_before);
+    assert!(paths_before.contains(&conflict_name));
+
+    restore_state(&vault_a, &old_state);
+    let out = vault_ok(&vault_a, &["sync"]);
+    assert!(out.contains("pushed 0 ops"), "{out}");
+    assert!(out.contains("pulled 0 files"), "{out}");
+    assert!(out.contains("conflicts 0"), "{out}");
+    assert_eq!(
+        fs::read_to_string(vault_a.join("shared.md")).unwrap(),
+        "B remote edit\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&conflict_path).unwrap(),
+        "A local edit\n"
+    );
+    let conflict_files: Vec<PathBuf> = fs::read_dir(&vault_a)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().contains("(conflict laptop"))
+                .unwrap_or(false)
+        })
+        .collect();
+    assert_eq!(conflict_files.len(), 1, "{conflict_files:?}");
+    let server_after = manifest(&server.url, &token_a, "main");
+    assert_eq!(server_after["rev"].as_u64().unwrap(), rev_before);
+    assert_eq!(manifest_paths(&server_after), paths_before);
+
+    // --- Cut 3: remote deletion applied to .trash, crash before state save.
+    fs::write(vault_a.join("gone.md"), "to be deleted\n").unwrap();
+    vault_ok(&vault_a, &["sync"]);
+    vault_ok(&vault_b, &["sync"]);
+    fs::remove_file(vault_b.join("gone.md")).unwrap();
+    vault_ok(&vault_b, &["sync"]);
+    let old_state = snapshot_state(&vault_a);
+    let rev_before = manifest(&server.url, &token_a, "main")["rev"]
+        .as_u64()
+        .unwrap();
+    let out = vault_ok(&vault_a, &["sync"]);
+    assert!(out.contains("trashed 1"), "{out}");
+    assert!(!vault_a.join("gone.md").exists());
+    let trash_files = list_tree(&vault_a.join(".trash"));
+    assert_eq!(trash_files.len(), 1, "{trash_files:?}");
+    assert!(trash_files[0].ends_with("gone.md"), "{trash_files:?}");
+    assert_eq!(
+        fs::read_to_string(vault_a.join(".trash").join(&trash_files[0])).unwrap(),
+        "to be deleted\n"
+    );
+    restore_state(&vault_a, &old_state);
+    let out = vault_ok(&vault_a, &["sync"]);
+    assert!(out.contains("pushed 0 ops"), "{out}");
+    assert!(out.contains("pulled 0 files"), "{out}");
+    assert!(out.contains("conflicts 0"), "{out}");
+    assert!(!vault_a.join("gone.md").exists());
+    assert_eq!(list_tree(&vault_a.join(".trash")).len(), 1);
+    assert_eq!(
+        manifest(&server.url, &token_a, "main")["rev"]
+            .as_u64()
+            .unwrap(),
+        rev_before
+    );
+
+    // --- Cut 4: outbox ops persisted offline, crash between blob uploads.
+    server.stop();
+    fs::write(vault_a.join("pending-a.md"), "pending A\n").unwrap();
+    fs::write(vault_a.join("pending-b.md"), "pending B\n").unwrap();
+    let out = vault_ok(&vault_a, &["sync"]);
+    assert!(out.contains("2 pending outbox ops"), "{out}");
+    let server = server.restart();
+    // Simulate that the first blob upload completed before the crash.
+    let pending_a_hash = vault_sync::core::hash::hash_bytes(b"pending A\n");
+    ureq::put(&format!(
+        "{}/v1/vaults/main/blobs/{pending_a_hash}",
+        server.url
+    ))
+    .set("Authorization", &format!("Bearer {token_a}"))
+    .send_bytes(b"pending A\n")
+    .unwrap();
+    // A leftover staging temp from an interrupted write must be ignored and cleaned.
+    let staging = vault_a.join(".vault-sync/tmp");
+    fs::create_dir_all(&staging).unwrap();
+    let leftover = staging.join("file-dead.tmp");
+    fs::write(&leftover, "partial").unwrap();
+    let rev_before = manifest(&server.url, &token_a, "main")["rev"]
+        .as_u64()
+        .unwrap();
+    let out = vault_ok(&vault_a, &["sync"]);
+    assert!(out.contains("pushed 2 ops"), "{out}");
+    assert!(out.contains("pending outbox 0"), "{out}");
+    assert!(!leftover.exists(), "staging temp should be cleaned on sync");
+    let remote = manifest(&server.url, &token_a, "main");
+    assert_eq!(remote["rev"].as_u64().unwrap(), rev_before + 2);
+    let paths = manifest_paths(&remote);
+    assert!(paths.contains(&"pending-a.md".to_string()));
+    assert!(paths.contains(&"pending-b.md".to_string()));
+    assert!(!paths.iter().any(|path| path.contains("tmp")));
+    let status = vault_ok(&vault_a, &["status"]);
+    assert!(status.contains("not in sync locally: 0"), "{status}");
+    assert!(status.contains("pending outbox ops: 0"), "{status}");
+
+    // Atomic state/config writes never leave temp files in `.vault-sync`.
+    let meta_entries: Vec<String> = fs::read_dir(vault_a.join(".vault-sync"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !meta_entries.iter().any(|name| name.contains(".tmp-")),
+        "{meta_entries:?}"
+    );
+    assert!(state_path_a.is_file());
+}

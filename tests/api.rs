@@ -1026,3 +1026,276 @@ async fn concurrent_ops_with_same_base_rev_one_wins_one_conflicts() {
     };
     assert_eq!(winner_hash, hash_bytes(winner));
 }
+
+fn uri_encode(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+async fn search(app: &Router, vault_id: &str, token: &str, query: &str) -> Vec<String> {
+    let (status, body) = get_json(
+        app,
+        &format!("/v1/vaults/{vault_id}/search?q={}", uri_encode(query)),
+        Some(token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "search {query:?} failed: {body}");
+    body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|result| result["path"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn search_normalizes_persian_letters_zwnj_diacritics_digits_and_phrases() {
+    let t = test_app(64 * 1024);
+    let files: &[(&str, &str)] = &[
+        // Title contains Arabic kaf; body does not contain the word at all.
+        ("notes/كتاب.md", "متن دیگر"),
+        ("notes/arabic.md", "علي به مدرسة رفت و كتاب خواند"),
+        ("notes/zwnj.md", "او می‌رود به خانه"),
+        ("notes/joined.md", "میرود"),
+        ("notes/tatweel.md", "كـــتاب خواندني است"),
+        ("notes/digits.md", "سال ۱۴۰۵"),
+        ("notes/phrase.md", "alpha beta gamma delta"),
+        ("notes/mixed.md", "سلام دنیای بزرگ"),
+    ];
+    for (index, (path, content)) in files.iter().enumerate() {
+        put_file(
+            &t.app,
+            "alpha",
+            &t.token_alpha,
+            path,
+            content.as_bytes(),
+            0,
+            &format!("fa-{index}"),
+        )
+        .await;
+    }
+
+    // Arabic kaf/yeh/teh marbuta match Persian spellings, including the title.
+    assert!(
+        search(&t.app, "alpha", &t.token_alpha, "کتاب")
+            .await
+            .contains(&"notes/كتاب.md".to_string())
+    );
+    assert!(
+        search(&t.app, "alpha", &t.token_alpha, "كتاب")
+            .await
+            .contains(&"notes/arabic.md".to_string())
+    );
+    assert!(
+        search(&t.app, "alpha", &t.token_alpha, "علی")
+            .await
+            .contains(&"notes/arabic.md".to_string())
+    );
+    assert!(
+        search(&t.app, "alpha", &t.token_alpha, "علي")
+            .await
+            .contains(&"notes/arabic.md".to_string())
+    );
+    assert!(
+        search(&t.app, "alpha", &t.token_alpha, "مدرسه")
+            .await
+            .contains(&"notes/arabic.md".to_string())
+    );
+    assert!(
+        search(&t.app, "alpha", &t.token_alpha, "مدرسة")
+            .await
+            .contains(&"notes/arabic.md".to_string())
+    );
+
+    // ZWNJ note is found by joined, ZWNJ, and spaced queries.
+    for query in ["میرود", "می‌رود", "می رود", "می‌رود خانه"] {
+        let results = search(&t.app, "alpha", &t.token_alpha, query).await;
+        assert!(
+            results.contains(&"notes/zwnj.md".to_string()),
+            "query {query:?} did not find notes/zwnj.md: {results:?}"
+        );
+    }
+    // A note spelled without ZWNJ is found by ZWNJ and spaced queries too.
+    for query in ["میرود", "می‌رود", "می رود"] {
+        let results = search(&t.app, "alpha", &t.token_alpha, query).await;
+        assert!(
+            results.contains(&"notes/joined.md".to_string()),
+            "query {query:?} did not find notes/joined.md: {results:?}"
+        );
+    }
+    // Highlighted snippet uses the normalized token.
+    let (_, body) = get_json(
+        &t.app,
+        &format!("/v1/vaults/alpha/search?q={}", uri_encode("میرود")),
+        Some(&t.token_alpha),
+    )
+    .await;
+    let zwnj_result = body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|result| result["path"] == "notes/zwnj.md")
+        .unwrap();
+    assert!(
+        zwnj_result["snippet"].as_str().unwrap().contains("[میرود]"),
+        "{}",
+        zwnj_result
+    );
+
+    // Tatweel/diacritics removal and Arabic yeh in the middle of a word.
+    assert!(
+        search(&t.app, "alpha", &t.token_alpha, "کتاب")
+            .await
+            .contains(&"notes/tatweel.md".to_string())
+    );
+    assert!(
+        search(&t.app, "alpha", &t.token_alpha, "خواندنی")
+            .await
+            .contains(&"notes/tatweel.md".to_string())
+    );
+
+    // Persian and ASCII digits are interchangeable in both directions.
+    assert_eq!(
+        search(&t.app, "alpha", &t.token_alpha, "1405").await,
+        vec!["notes/digits.md"]
+    );
+    assert_eq!(
+        search(&t.app, "alpha", &t.token_alpha, "۱۴۰۵").await,
+        vec!["notes/digits.md"]
+    );
+
+    // Exact phrase search: order matters for quoted phrases.
+    assert_eq!(
+        search(&t.app, "alpha", &t.token_alpha, "\"beta gamma\"").await,
+        vec!["notes/phrase.md"]
+    );
+    assert!(
+        search(&t.app, "alpha", &t.token_alpha, "\"gamma beta\"")
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        search(&t.app, "alpha", &t.token_alpha, "beta \"gamma delta\"").await,
+        vec!["notes/phrase.md"]
+    );
+    assert_eq!(
+        search(&t.app, "alpha", &t.token_alpha, "سلام \"دنیای بزرگ\"").await,
+        vec!["notes/mixed.md"]
+    );
+    // Persian phrase with ZWNJ normalizes to the same tokens.
+    assert!(
+        search(&t.app, "alpha", &t.token_alpha, "\"می‌رود به\"")
+            .await
+            .contains(&"notes/zwnj.md".to_string())
+    );
+
+    // Vault scoping still holds for normalized queries.
+    assert!(
+        search(&t.app, "beta", &t.token_beta, "میرود")
+            .await
+            .is_empty()
+    );
+}
+
+#[test]
+fn legacy_raw_fts_database_is_reindexed_with_normalized_persian_on_open() {
+    use vault_sync::core::model::{OpInput, OpKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path();
+    let blobs = BlobStore::new(data_dir).unwrap();
+    {
+        let db = Database::open(data_dir).unwrap();
+        db.create_vault("main", "main").unwrap();
+        let raw = "كتاب علي".as_bytes().to_vec();
+        let hash = hash_bytes(&raw);
+        blobs.put("main", &hash, &raw).unwrap();
+        db.record_blob("main", &hash, raw.len() as u64).unwrap();
+        let op = OpInput {
+            client_op_id: "legacy-1".into(),
+            kind: OpKind::Put,
+            path: "legacy.md".into(),
+            blob_hash: Some(hash.clone()),
+            base_rev: 0,
+        };
+        let results = db
+            .push_ops("main", "legacy-device", &[op], &blobs, 1)
+            .unwrap();
+        assert!(matches!(
+            results.as_slice(),
+            [vault_sync::core::model::OpResult::Ok { .. }]
+        ));
+        // A legacy row whose blob is missing must not block the migration.
+        let missing_hash = "f".repeat(64);
+        let conn = rusqlite::Connection::open(data_dir.join("vault.db")).unwrap();
+        conn.execute(
+            "INSERT INTO blobs (vault_id, hash, size, created_at) VALUES ('main', ?1, 1, 1)",
+            rusqlite::params![missing_hash],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO files (vault_id, path, blob_hash, size, rev, deleted, updated_by, updated_at)
+             VALUES ('main', 'broken.md', ?1, 1, 99, 0, 'legacy-device', 1)",
+            rusqlite::params![missing_hash],
+        )
+        .unwrap();
+    }
+
+    // Downgrade the FTS table to the old raw (unnormalized) layout and mark
+    // the database as the previous schema version.
+    {
+        let conn = rusqlite::Connection::open(data_dir.join("vault.db")).unwrap();
+        conn.execute("DELETE FROM notes_fts", []).unwrap();
+        conn.execute(
+            "INSERT INTO notes_fts (vault_id, path, title, body) VALUES ('main', 'legacy.md', 'legacy', 'كتاب علي')",
+            [],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 0).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 0);
+    }
+
+    // Reopening migrates forward: rebuilds from live .md blobs using
+    // normalized text, bumps user_version, and is idempotent on next open.
+    {
+        let db = Database::open(data_dir).unwrap();
+        let found = db.search("main", "کتاب", 10).unwrap();
+        assert_eq!(found.results.len(), 1);
+        assert_eq!(found.results[0].path, "legacy.md");
+        // Persian-yeh query with ASCII digits-agnostic normalization finds the
+        // row that was raw-indexed with Arabic yeh before migration.
+        let found = db.search("main", "علی", 10).unwrap();
+        assert_eq!(found.results.len(), 1);
+        assert_eq!(found.results[0].path, "legacy.md");
+        let conn = rusqlite::Connection::open(data_dir.join("vault.db")).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+        let fts_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM notes_fts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(fts_rows, 1);
+    }
+    {
+        let db = Database::open(data_dir).unwrap();
+        let found = db.search("main", "علی", 10).unwrap();
+        assert_eq!(found.results.len(), 1);
+        let conn = rusqlite::Connection::open(data_dir.join("vault.db")).unwrap();
+        let fts_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM notes_fts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(fts_rows, 1);
+    }
+}
