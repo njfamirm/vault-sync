@@ -2,10 +2,11 @@ use serde_json::{Map, Value, json};
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
-use crate::client::http::{ApiClient, ApiError};
+use crate::client::http::ApiError;
 use crate::core::hash::hash_bytes;
 use crate::core::model::{OpInput, OpKind, OpResult};
 use crate::core::path::{RESERVED_COMPONENTS, validate_user_path};
+use crate::mcp::backend::VaultBackend;
 
 pub const TOOL_NAMES: [&str; 9] = [
     "vault_map",
@@ -178,7 +179,7 @@ fn map_api_error(err: ApiError) -> ToolError {
     }
 }
 
-fn ensure_blob(api: &ApiClient, hash: &str, bytes: &[u8]) -> Result<(), ToolError> {
+fn ensure_blob(api: &dyn VaultBackend, hash: &str, bytes: &[u8]) -> Result<(), ToolError> {
     let exists = api.head_blob(hash).map_err(map_api_error)?;
     if !exists {
         api.put_blob(hash, bytes).map_err(map_api_error)?;
@@ -186,7 +187,7 @@ fn ensure_blob(api: &ApiClient, hash: &str, bytes: &[u8]) -> Result<(), ToolErro
     Ok(())
 }
 
-fn push_single(api: &ApiClient, op: OpInput) -> Result<u64, ToolError> {
+fn push_single(api: &dyn VaultBackend, op: OpInput) -> Result<u64, ToolError> {
     let path = op.path.clone();
     let response = api
         .push_ops(std::slice::from_ref(&op))
@@ -218,7 +219,7 @@ fn take_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
-fn vault_map(api: &ApiClient, vault_id: &str, args: &Args<'_>) -> Result<Value, ToolError> {
+fn vault_map(api: &dyn VaultBackend, vault_id: &str, args: &Args<'_>) -> Result<Value, ToolError> {
     let limit = args.optional_u64("limit")?.unwrap_or(200).clamp(1, 500) as usize;
     let offset = args.optional_u64("offset")?.unwrap_or(0) as usize;
     let manifest = api.manifest().map_err(map_api_error)?;
@@ -255,7 +256,7 @@ fn vault_map(api: &ApiClient, vault_id: &str, args: &Args<'_>) -> Result<Value, 
     Ok(payload)
 }
 
-fn list(api: &ApiClient, vault_id: &str, args: &Args<'_>) -> Result<Value, ToolError> {
+fn list(api: &dyn VaultBackend, vault_id: &str, args: &Args<'_>) -> Result<Value, ToolError> {
     let prefix = match args.optional_str("prefix")? {
         Some(raw) => validated_prefix(raw)?,
         None => String::new(),
@@ -298,7 +299,7 @@ fn list(api: &ApiClient, vault_id: &str, args: &Args<'_>) -> Result<Value, ToolE
     Ok(payload)
 }
 
-fn read_file(api: &ApiClient, vault_id: &str, args: &Args<'_>) -> Result<Value, ToolError> {
+fn read_file(api: &dyn VaultBackend, vault_id: &str, args: &Args<'_>) -> Result<Value, ToolError> {
     let path = validated_path(args, "path")?;
     let max_chars = args
         .optional_u64("max_chars")?
@@ -359,7 +360,7 @@ fn read_file(api: &ApiClient, vault_id: &str, args: &Args<'_>) -> Result<Value, 
     Ok(payload)
 }
 
-fn write_file(api: &ApiClient, args: &Args<'_>) -> Result<Value, ToolError> {
+fn write_file(api: &dyn VaultBackend, args: &Args<'_>) -> Result<Value, ToolError> {
     let path = validated_path(args, "path")?;
     let content = args.required_str("content")?;
     let expected = args.optional_str("expected_hash")?;
@@ -443,7 +444,7 @@ fn write_file(api: &ApiClient, args: &Args<'_>) -> Result<Value, ToolError> {
     }))
 }
 
-fn edit_file(api: &ApiClient, args: &Args<'_>) -> Result<Value, ToolError> {
+fn edit_file(api: &dyn VaultBackend, args: &Args<'_>) -> Result<Value, ToolError> {
     let path = validated_path(args, "path")?;
     let old_string = args.required_str("old_string")?;
     if old_string.is_empty() {
@@ -543,7 +544,7 @@ fn edit_file(api: &ApiClient, args: &Args<'_>) -> Result<Value, ToolError> {
     }))
 }
 
-fn search(api: &ApiClient, args: &Args<'_>) -> Result<Value, ToolError> {
+fn search(api: &dyn VaultBackend, args: &Args<'_>) -> Result<Value, ToolError> {
     let query = args.required_str("query")?;
     if query.trim().is_empty() {
         return Err(ToolError::invalid("query must not be empty"));
@@ -575,7 +576,7 @@ fn search(api: &ApiClient, args: &Args<'_>) -> Result<Value, ToolError> {
     Ok(payload)
 }
 
-fn note_links(api: &ApiClient, args: &Args<'_>) -> Result<Value, ToolError> {
+fn note_links(api: &dyn VaultBackend, args: &Args<'_>) -> Result<Value, ToolError> {
     let path = validated_path(args, "path")?;
     let response = match api.links(&path) {
         Ok(response) => response,
@@ -602,7 +603,7 @@ fn note_links(api: &ApiClient, args: &Args<'_>) -> Result<Value, ToolError> {
 }
 
 pub fn call_tool(
-    api: &ApiClient,
+    api: &dyn VaultBackend,
     vault_id: &str,
     name: &str,
     arguments: &Value,

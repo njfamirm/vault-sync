@@ -1,0 +1,73 @@
+# vault-sync sync hub + MCP HTTP service.
+# - Runs only inside Docker; no published ports and no Traefik labels.
+# - Joins the existing external `proxy` network with a Docker-only DNS alias
+#   `vault-sync.internal` (temporary alias until obsidian-mcp cutover; the
+#   existing `mcp.internal` alias stays on obsidian-mcp untouched).
+# - State (SQLite + content-addressed blobs) lives in the named volume
+#   `vault_data:/data`.
+# - Tokens come from the environment (GitHub Actions secrets on CI); nothing
+#   secret is baked into the image. `VAULT_SYNC_MCP_TOKEN` is hashed into the
+#   database as a bootstrap device token at startup and never stored in clear.
+name: vault-sync
+
+networks:
+  proxy:
+    external: true
+
+volumes:
+  vault_data:
+
+services:
+  vault-sync:
+    image: ghcr.io/njfamirm/vault-sync:${VAULT_SYNC_IMAGE_TAG:-latest}
+    container_name: vault-sync
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 15s
+
+    networks:
+      proxy:
+        aliases:
+          - vault-sync.internal
+          - vault-sync
+
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    user: '1001:1001'
+
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 512m
+          pids: 128
+
+    volumes:
+      - vault_data:/data
+
+    environment:
+      - VAULT_SYNC_DATA_DIR=/data
+      - VAULT_SYNC_BIND=0.0.0.0:3102
+      - VAULT_SYNC_VAULT_ID=${VAULT_SYNC_VAULT_ID:-main}
+      - VAULT_SYNC_MCP_TOKEN=${VAULT_SYNC_MCP_TOKEN:?set VAULT_SYNC_MCP_TOKEN (GitHub secret / env)}
+      - VAULT_SYNC_BOOTSTRAP_TOKEN=${VAULT_SYNC_MCP_TOKEN}
+      - VAULT_SYNC_BOOTSTRAP_DEVICE=${VAULT_SYNC_BOOTSTRAP_DEVICE:-mcp}
+      - VAULT_SYNC_MAX_BLOB_BYTES=${VAULT_SYNC_MAX_BLOB_BYTES:-67108864}
+
+    healthcheck:
+      test: ['CMD', '/usr/local/bin/vault-sync', 'healthcheck', '--url', 'http://127.0.0.1:3102/healthz']
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+      start_interval: 2s
+
+    logging:
+      driver: journald
+      options:
+        tag: 'vault-sync'

@@ -27,3 +27,7 @@ tokens.*
 
 # OS noise
 .DS_Store
+
+# Local deployment env (deploy coordinates/tokens stay in GitHub Secrets)
+/env/production.env
+/env/*.local.env

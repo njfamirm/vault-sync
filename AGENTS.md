@@ -16,7 +16,7 @@ cargo build
 - `src/core/`: pure logic (models, path/hash/link/search helpers, reconciliation engine). No network, no SQLite, no wall clock; time/device labels arrive via `ReconcileCtx`. Keep it unit-tested.
 - `src/server/`: axum API, `db.rs` (all SQL lives here; transactions via `BEGIN IMMEDIATE`), `blobs.rs` (per-vault content-addressed files). Validate at the API boundary.
 - `src/client/`: HTTP client (`http.rs`), local state/outbox/atomic writes/scan (`store.rs`), sync orchestration (`sync.rs`), CLI (`cli.rs`).
-- `src/mcp/`: JSON-RPC/MCP protocol (`protocol.rs`), tool schemas, tool handlers (`tools.rs`). Tools call the same HTTP API, never the DB directly.
+- `src/mcp/`: JSON-RPC/MCP protocol (`protocol.rs`), tool schemas, tool handlers (`tools.rs`), `VaultBackend` (`backend.rs`). Stdio MCP uses `ApiClient`; the hub's stateless Streamable HTTP `POST /mcp` uses `server/mcp.rs::InternalBackend` over the same DB/blob store. Both share one handler and the nine tools.
 
 ## Invariants (do not break)
 
@@ -30,6 +30,14 @@ cargo build
 - Tenant isolation: every DB query is filtered by the token's vault; cross-vault access is 403. Only token hashes are stored.
 - Every MCP tool result containing vault data carries `untrusted: true`; writes require `expected_hash` to overwrite.
 - No secrets, tokens, PII, or real vault data in code, tests, docs, or commits. Tests use generated data only.
+
+## Deployment and HTTP MCP invariants
+
+- **Docker-only**: deploy and run only via Docker compose (`Dockerfile`, `compose.yml`), never bare-metal/systemd/PM2. Image `ghcr.io/njfamirm/vault-sync:latest`/`:sha`; named volume `vault_data:/data`; external `proxy` network; container port 3102; read-only rootfs, cap_drop ALL, non-root 1001, tmpfs /tmp, limits, journald, healthcheck via `vault-sync healthcheck` (no curl/node in image).
+- **CI/CD**: GitHub Actions only; secrets in GitHub Secrets (`DEPLOY_SSH_KEY`, `PRODUCTION_ENV`, `VAULT_SYNC_MCP_TOKEN`); publish to GHCR with `GITHUB_TOKEN`; deploy over SSH (`DOCKER_HOST=ssh://...` via cloudflared ProxyCommand + pinned host key); never commit/print secrets or private keys.
+- **HTTP MCP `/mcp`**: stateless Streamable HTTP; JSON-RPC single object; JSON response; notifications → 202 empty; GET/DELETE → 405; Bearer device/bootstrap token; in-process backend must keep the same validation/conflict rules as the API. Stdio stays supported.
+- **Bootstrap token**: `VAULT_SYNC_BOOTSTRAP_TOKEN`/`VAULT_SYNC_VAULT_ID`/`VAULT_SYNC_BOOTSTRAP_DEVICE` at server startup; only hash stored; rotation reuses the named device and invalidates the old hash; same revoked token stays revoked; cross-vault reuse rejected.
+- **Cutover**: `obsidian-mcp` keeps `mcp.internal` and stays running until deliberate cutover; `vault-sync` temporarily uses `vault-sync.internal` on the `proxy` network. Do not modify/stop `obsidian-mcp` during deployment of vault-sync.
 
 ## Docs
 

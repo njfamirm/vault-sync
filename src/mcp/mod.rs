@@ -1,3 +1,4 @@
+pub mod backend;
 pub mod protocol;
 pub mod tools;
 
@@ -9,6 +10,7 @@ use serde_json::Value;
 use crate::client::http::ApiClient;
 use crate::client::store::load_config;
 use crate::error::{AppError, AppResult};
+use crate::mcp::backend::VaultBackend;
 
 #[derive(Debug, Default, Clone)]
 pub struct McpOptions {
@@ -51,13 +53,16 @@ pub fn resolve_options(options: McpOptions) -> AppResult<(String, String, String
 }
 
 pub struct McpHandler {
-    api: ApiClient,
+    api: Box<dyn VaultBackend>,
     vault_id: String,
 }
 
 impl McpHandler {
-    pub fn new(api: ApiClient, vault_id: String) -> Self {
-        Self { api, vault_id }
+    pub fn new(api: impl VaultBackend + 'static, vault_id: String) -> Self {
+        Self {
+            api: Box::new(api),
+            vault_id,
+        }
     }
 
     /// Handle one JSON-RPC message. Returns `None` for notifications (no reply).
@@ -117,7 +122,7 @@ impl McpHandler {
             .cloned()
             .unwrap_or_else(|| serde_json::json!({}));
         Ok(
-            match tools::call_tool(&self.api, &self.vault_id, name, &arguments) {
+            match tools::call_tool(self.api.as_ref(), &self.vault_id, name, &arguments) {
                 Ok(payload) => tools::success_result(payload),
                 Err(err) => tools::error_result(&err),
             },

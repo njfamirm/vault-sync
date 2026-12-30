@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::time::Duration;
 
 use crate::client::http::ApiClient;
 use crate::client::store::{Config, init_vault, load_config, load_state, save_config, scan_local};
@@ -343,4 +344,35 @@ pub fn cmd_admin_device_list(data_dir: &Path, vault_id: Option<&str>) -> AppResu
         );
     }
     Ok(())
+}
+
+/// Container/local health probe: GET the hub's `/healthz` and require
+/// `status == "ok"`. Uses the binary itself so images do not need curl/node.
+pub fn cmd_healthcheck(url: &str) -> AppResult<()> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(2))
+        .timeout(Duration::from_secs(3))
+        .build();
+    let response = agent
+        .get(url)
+        .call()
+        .map_err(|err| AppError::msg(format!("healthcheck failed: {err}")))?;
+    if response.status() != 200 {
+        return Err(AppError::msg(format!(
+            "healthcheck returned HTTP {}",
+            response.status()
+        )));
+    }
+    let body = response
+        .into_string()
+        .map_err(|err| AppError::msg(format!("healthcheck read failed: {err}")))?;
+    let value: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|err| AppError::msg(format!("healthcheck returned invalid JSON: {err}")))?;
+    if value.get("status").and_then(|status| status.as_str()) == Some("ok") {
+        Ok(())
+    } else {
+        Err(AppError::msg(format!(
+            "healthcheck returned unexpected status: {body}"
+        )))
+    }
 }

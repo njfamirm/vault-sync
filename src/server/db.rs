@@ -385,6 +385,137 @@ impl Database {
         }
     }
 
+    /// Resolve a device token without a vault id in the URL (used by `/mcp`).
+    pub fn authenticate_any(&self, token: &str) -> Result<AuthInfo, AuthError> {
+        if token.is_empty() || token.len() > 256 {
+            return Err(AuthError::Unauthorized);
+        }
+        let token_hash = hash_token(token);
+        let conn = self.lock();
+        let row: Option<(String, String, Option<i64>)> = conn
+            .query_row(
+                "SELECT id, vault_id, revoked_at FROM devices WHERE token_hash = ?1",
+                params![token_hash],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|_| AuthError::Unauthorized)?;
+        let Some((device_id, vault_id, None)) = row else {
+            return Err(AuthError::Unauthorized);
+        };
+        let vault_exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM vaults WHERE id = ?1",
+                params![vault_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| AuthError::Unauthorized)?;
+        if vault_exists.is_none() {
+            return Err(AuthError::Unauthorized);
+        }
+        Ok(AuthInfo {
+            device_id,
+            vault_id,
+        })
+    }
+
+    /// Provision or rotate a deployment-provided bootstrap device token.
+    ///
+    /// The raw token comes from an environment variable and is never stored or
+    /// logged; only its hash is persisted.
+    /// * Existing token hash in the same vault: reuse that device (if an admin
+    ///   revoked it, it stays revoked).
+    /// * Token hash belonging to another vault: fail closed, never cross-wire.
+    /// * New token: create the vault if missing, then rotate the named
+    ///   bootstrap device's hash (re-enabling it) or insert a new device.
+    pub fn ensure_bootstrap_device(
+        &self,
+        vault_id: &str,
+        device_name: &str,
+        token: &str,
+    ) -> Result<String, DbError> {
+        if !is_valid_vault_id(vault_id) {
+            return Err(DbError::InvalidVaultId(vault_id.to_string()));
+        }
+        let device_name = device_name.trim();
+        if device_name.is_empty()
+            || device_name.len() > 64
+            || device_name.chars().any(|c| c.is_control())
+        {
+            return Err(DbError::Invalid(
+                "bootstrap device name must be 1-64 printable chars".into(),
+            ));
+        }
+        if token.len() < 32
+            || token.len() > 256
+            || token.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(DbError::Invalid(
+                "bootstrap token must be 32-256 non-whitespace characters".into(),
+            ));
+        }
+        let token_hash = hash_token(token);
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let by_token: Option<(String, String, Option<i64>)> = tx
+            .query_row(
+                "SELECT id, vault_id, revoked_at FROM devices WHERE token_hash = ?1",
+                params![token_hash],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if let Some((device_id, token_vault, _revoked)) = by_token {
+            if token_vault != vault_id {
+                return Err(DbError::Invalid(
+                    "bootstrap token is already registered to another vault".into(),
+                ));
+            }
+            tx.commit()?;
+            return Ok(device_id);
+        }
+        let vault_exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM vaults WHERE id = ?1",
+                params![vault_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if vault_exists.is_none() {
+            tx.execute(
+                "INSERT INTO vaults (id, name, created_at) VALUES (?1, ?2, ?3)",
+                params![vault_id, vault_id, now_secs()],
+            )?;
+            tx.execute(
+                "INSERT INTO vault_state (vault_id, last_seq) VALUES (?1, 0)",
+                params![vault_id],
+            )?;
+        }
+        let by_name: Option<String> = tx
+            .query_row(
+                "SELECT id FROM devices WHERE vault_id = ?1 AND name = ?2 ORDER BY created_at, id LIMIT 1",
+                params![vault_id, device_name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let device_id = if let Some(id) = by_name {
+            tx.execute(
+                "UPDATE devices SET token_hash = ?1, revoked_at = NULL WHERE id = ?2",
+                params![token_hash, id],
+            )?;
+            id
+        } else {
+            let id = uuid::Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO devices (id, vault_id, name, token_hash, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, vault_id, device_name, token_hash, now_secs()],
+            )?;
+            id
+        };
+        tx.commit()?;
+        Ok(device_id)
+    }
+
     // --------------------------------------------------------------- blobs
 
     pub fn record_blob(&self, vault_id: &str, hash: &str, size: u64) -> Result<(), DbError> {

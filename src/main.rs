@@ -58,12 +58,28 @@ enum Commands {
     Trash,
     /// Run the HTTP sync server.
     Serve {
-        #[arg(long)]
+        /// Server data directory (env: VAULT_SYNC_DATA_DIR).
+        #[arg(long, env = "VAULT_SYNC_DATA_DIR")]
         data_dir: PathBuf,
-        #[arg(long, default_value = "127.0.0.1:8787")]
+        /// Listen address (env: VAULT_SYNC_BIND).
+        #[arg(long, env = "VAULT_SYNC_BIND", default_value = "127.0.0.1:8787")]
         bind: String,
-        #[arg(long, default_value_t = 64 * 1024 * 1024)]
+        /// Maximum accepted blob size in bytes (env: VAULT_SYNC_MAX_BLOB_BYTES).
+        #[arg(
+            long,
+            env = "VAULT_SYNC_MAX_BLOB_BYTES",
+            default_value_t = 64 * 1024 * 1024
+        )]
         max_blob_bytes: usize,
+    },
+    /// Probe the HTTP hub's /healthz endpoint (for Docker healthchecks).
+    Healthcheck {
+        #[arg(
+            long,
+            env = "VAULT_SYNC_HEALTHCHECK_URL",
+            default_value = "http://127.0.0.1:3102/healthz"
+        )]
+        url: String,
     },
     /// Run the native MCP server over stdio (newline-delimited JSON-RPC).
     Mcp {
@@ -151,6 +167,7 @@ fn run(cli: Cli) -> AppResult<()> {
                 .build()?;
             runtime.block_on(server::serve(data_dir, bind, max_blob_bytes))
         }
+        Commands::Healthcheck { url } => cli::cmd_healthcheck(&url),
         Commands::Mcp {
             url,
             token,

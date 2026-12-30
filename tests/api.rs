@@ -1299,3 +1299,93 @@ fn legacy_raw_fts_database_is_reindexed_with_normalized_persian_on_open() {
         assert_eq!(fts_rows, 1);
     }
 }
+
+#[test]
+fn bootstrap_device_provisioning_is_hashed_rotated_and_vault_scoped() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    let t1 = "a".repeat(64);
+    let t2 = "b".repeat(64);
+    let t3 = "c".repeat(64);
+
+    // Short/weak tokens are rejected.
+    assert!(
+        db.ensure_bootstrap_device("alpha", "bootstrap", "short")
+            .is_err()
+    );
+    assert!(
+        db.ensure_bootstrap_device("alpha", "bootstrap", "has space".repeat(4).as_str())
+            .is_err()
+    );
+
+    // Creates the vault if missing and provisions the named device.
+    let id1 = db
+        .ensure_bootstrap_device("alpha", "bootstrap", &t1)
+        .unwrap();
+    assert!(db.vault_exists("alpha").unwrap());
+    let auth = db.authenticate_any(&t1).unwrap();
+    assert_eq!(auth.device_id, id1);
+    assert_eq!(auth.vault_id, "alpha");
+
+    // Same token + same vault is idempotent.
+    assert_eq!(
+        db.ensure_bootstrap_device("alpha", "bootstrap", &t1)
+            .unwrap(),
+        id1
+    );
+
+    // A token bound to one vault can never be re-used for another vault.
+    assert!(
+        db.ensure_bootstrap_device("beta", "bootstrap", &t1)
+            .is_err()
+    );
+    assert!(!db.vault_exists("beta").unwrap());
+    assert!(db.authenticate_any(&t1).unwrap().vault_id == "alpha");
+
+    // Rotating the token keeps the same device row and invalidates the old token.
+    let id2 = db
+        .ensure_bootstrap_device("alpha", "bootstrap", &t2)
+        .unwrap();
+    assert_eq!(id2, id1);
+    assert!(db.authenticate_any(&t1).is_err());
+    assert_eq!(db.authenticate_any(&t2).unwrap().device_id, id1);
+    assert_eq!(db.list_devices(Some("alpha")).unwrap().len(), 1);
+
+    // Re-running with the same (revoked) token must NOT silently un-revoke it.
+    assert!(db.revoke_device(&id1).unwrap());
+    assert!(db.authenticate_any(&t2).is_err());
+    assert_eq!(
+        db.ensure_bootstrap_device("alpha", "bootstrap", &t2)
+            .unwrap(),
+        id1
+    );
+    assert!(db.authenticate_any(&t2).is_err());
+
+    // A new deployment token re-enables the named bootstrap device.
+    assert_eq!(
+        db.ensure_bootstrap_device("alpha", "bootstrap", &t3)
+            .unwrap(),
+        id1
+    );
+    assert_eq!(db.authenticate_any(&t3).unwrap().device_id, id1);
+    assert!(db.authenticate_any(&t2).is_err());
+
+    // Invalid vault ids / device names are rejected.
+    assert!(
+        db.ensure_bootstrap_device("Bad ID", "bootstrap", &t3)
+            .is_err()
+    );
+    assert!(db.ensure_bootstrap_device("alpha", "", &t3).is_err());
+
+    // Only the BLAKE3 hash is stored, never the raw token.
+    let conn = rusqlite::Connection::open(dir.path().join("vault.db")).unwrap();
+    let stored: String = conn
+        .query_row(
+            "SELECT token_hash FROM devices WHERE id = ?1",
+            rusqlite::params![id1],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, vault_sync::server::db::hash_token(&t3));
+    assert_ne!(stored, t3);
+}
