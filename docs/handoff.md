@@ -28,9 +28,23 @@ MVP phase 1 is implemented, verified locally (`fmt`, `clippy -D warnings`, `test
 2. Atomic state + crash cut points: state/config/outbox were already temp+fsync+rename; vault-file temp staging moved to `.vault-sync/tmp/` and leftover cleanup added; cut-point tests added.
 3. Persian FTS normalization: implemented in `src/core/text.rs` + `src/core/search.rs`, indexed/query normalized, legacy DB reindexed via `user_version=2`; README + ADR-0002 + API tests added.
 
-## Deployment verification log
+## Deployment verification log (live as of 2026-12-30)
 
-- Filled after the deploy workflow run on `main`: see final handoff entry / PR comments (container health, volume, HTTP MCP initialize/tools/list, logs, network alias).
+- PR #2 merged to `main` (`d08baf0ac4f51a931b3e77a1189e48a8ef52c238`); workflow run `52824974128` succeeded: check job `163519913850`, publish `163520683741`, docker-smoke `163522659739`, deploy `163522889248` (`https://github.com/njfamirm/vault-sync/actions/runs/52824974128`).
+- Server: container `vault-sync` `Up (healthy)` running image `ghcr.io/njfamirm/vault-sync:d08baf0...`; `ReadonlyRootfs=true`, `User=1001:1001`, `CapDrop=[ALL]`, `SecurityOpt=[no-new-privileges:true]`, `Tmpfs=/tmp`, `Memory=512Mi`, `NanoCpus=0.5`, `PidsLimit=128`, `LogDriver=journald` tag `vault-sync`, `Init=true` (docker-init is PID 1), no published ports (`3102/tcp: null`), network `proxy` with aliases `vault-sync.internal` + `vault-sync`.
+- Volume `vault-sync_vault_data` mounted at `/data` (rw), contains `vault.db`, `vault.db-wal`, `vault.db-shm`, `blobs/` owned by uid/gid 1001.
+- HTTP checks via `proxy` network: `/healthz` 200; `POST /mcp` without token 401; with bootstrap Bearer token `initialize` returns `serverInfo.name=vault-sync` (protocol 2025-06-18) and `tools/list` returns all 9 tools; in-container `vault-sync healthcheck --url http://vault-sync.internal:3102/healthz` succeeds (alias DNS verified).
+- Logs: only startup lines (`bootstrap device 'mcp' is active for vault 'main'`, `listening on http://0.0.0.0:3102`); no errors; bootstrap token does not appear in journald logs.
+- `obsidian-mcp` untouched: `Up 3 days (healthy)`, `mcp.internal` alias still on it; no conflict with `vault-sync.internal`.
+- GitHub Secrets set (names only): `DEPLOY_SSH_KEY` (project ed25519 key; public key in server root `authorized_keys`), `PRODUCTION_ENV`, `VAULT_SYNC_MCP_TOKEN`.
+- Rollback: redeploy previous SHA tag (`VAULT_SYNC_IMAGE_TAG=<old-sha> docker compose up -d --pull always` over SSH) or `git revert`; data lives in `vault-sync_vault_data` volume.
+
+### Final cutover remaining (not done)
+
+1. Populate the production vault: initial sync from a device (`vault-sync init/connect/sync`) or decide the migration from the `obsidian-mcp` Git-backed vault; keep `obsidian-mcp` as fallback until verified.
+2. Verify tool parity for every obsidian-mcp tool agents actually use (remote MCP currently exposes the 9 vault tools: vault_map, list, read_note, read_file, write_note, write_file, edit_file, search, note_links).
+3. Point clients at `http://vault-sync.internal:3102/mcp` with the bearer token and soak-test; back up the `vault-sync_vault_data` volume before switching.
+4. Move the `mcp.internal` alias from `obsidian-mcp` to `vault-sync` (compose alias change), then stop/remove `obsidian-mcp` only after the new path is verified; keep its data/backup until then.
 
 ## Next steps (phase 2+)
 
