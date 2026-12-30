@@ -242,6 +242,30 @@ describe("headless plugin sync engine (mock vault adapter + mock hub)", () => {
     expect(a.fs.text("p2.md")).toBe("remote2\n");
   });
 
+  test("initial sync chunks outbox pushes beyond the 500-ops server batch limit", async () => {
+    const hub = new MockHub();
+    const client = makeClient({ hub, device: "laptop", now: () => NOW });
+    for (let i = 0; i < 520; i += 1) {
+      client.fs.seedText(`notes/n-${String(i).padStart(3, "0")}.md`, `# ${i}\n`);
+    }
+    const report = await client.sync();
+    expect(report.online).toBe(true);
+    expect(report.errors).toEqual([]);
+    expect(report.conflicts).toEqual([]);
+    expect(report.pushedOps).toBe(520);
+    expect(report.pending).toBe(0);
+    expect(client.state.outbox).toEqual([]);
+    expect(hub.files.size).toBe(520);
+    expect(Object.keys(client.state.files)).toHaveLength(520);
+    expect(hub.opsBatchSizes).toEqual([500, 20]);
+
+    // Second sync is a no-op; no further batch is sent.
+    const again = await client.sync();
+    expect(again.pushedOps).toBe(0);
+    expect(again.pulledFiles).toBe(0);
+    expect(hub.opsBatchSizes).toEqual([500, 20]);
+  });
+
   test("authentication errors are surfaced (not treated as offline) and do not enqueue", async () => {
     const hub = new MockHub();
     const client = makeClient({ hub, device: "laptop", now: () => NOW });

@@ -14,6 +14,7 @@ import {
   isIgnoredComponent as wasmIsIgnoredComponent,
   isReservedPath as wasmIsReservedPath,
   isValidHash as wasmIsValidHash,
+  maxOpsPerBatch as wasmMaxOpsPerBatch,
   normalizePersian as wasmNormalizePersian,
   normalizeRelPath as wasmNormalizeRelPath,
   parseFrontmatter as wasmParseFrontmatter,
@@ -103,6 +104,10 @@ export function titleFromPath(path: string): string {
 
 export function formatTimestampCompact(unixSeconds: number): string {
   return wasmFormatTimestampCompact(unixSeconds);
+}
+
+export function maxOpsPerBatch(): number {
+  return wasmMaxOpsPerBatch();
 }
 
 // ------------------------------------------------------------------- links

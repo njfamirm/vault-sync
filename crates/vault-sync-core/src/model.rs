@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
 
+/// Maximum number of ops accepted by the hub in one `POST /ops` request.
+/// Clients must chunk their outbox to stay within this server-side bound.
+pub const MAX_OPS_PER_BATCH: usize = 500;
+
 /// API-level data transfer objects shared by server, client, and MCP.
 ///
 /// Every field crossing the wire is explicit JSON. Lists are returned sorted

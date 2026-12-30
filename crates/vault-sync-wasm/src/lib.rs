@@ -333,6 +333,12 @@ pub fn format_timestamp_compact(unix_secs: f64) -> String {
     core_format_timestamp_compact(unix_secs as i64)
 }
 
+/// Maximum ops accepted in one `POST /ops` request; clients chunk to this.
+#[wasm_bindgen(js_name = maxOpsPerBatch)]
+pub fn max_ops_per_batch() -> u32 {
+    vault_sync_core::model::MAX_OPS_PER_BATCH as u32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,6 +360,7 @@ mod tests {
         assert_eq!(build_fts_query("می‌رود").as_deref(), Some("\"میرود\"*"));
         assert_eq!(title_from_path("notes/daily.md"), "daily");
         assert_eq!(format_timestamp_compact(1_767_225_600.0), "20260101-000000");
+        assert_eq!(max_ops_per_batch(), 500);
     }
 
     #[test]

@@ -1127,3 +1127,44 @@ fn crash_cut_points_between_file_apply_and_state_save_converge_without_loss() {
     );
     assert!(state_path_a.is_file());
 }
+
+#[test]
+fn initial_sync_batches_outbox_beyond_500_ops() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("server");
+    let token = token_from_output(&ok(&[
+        "admin",
+        "init",
+        "--data-dir",
+        data_dir.to_str().unwrap(),
+        "--vault-id",
+        "main",
+        "--device",
+        "laptop",
+    ]));
+    let server = Server::start(&data_dir, None);
+    let vault = tmp.path().join("vault-bulk");
+    init_connect(&vault, &server.url, &token, "main", "laptop");
+    fs::create_dir_all(vault.join("notes")).unwrap();
+    for index in 0..520 {
+        fs::write(
+            vault.join(format!("notes/bulk-{index:03}.md")),
+            format!("# Bulk note {index}\n"),
+        )
+        .unwrap();
+    }
+
+    let out = vault_ok(&vault, &["sync"]);
+    assert!(out.contains("pushed 520 ops"), "{out}");
+    assert!(out.contains("pending outbox 0"), "{out}");
+    let remote = manifest(&server.url, &token, "main");
+    assert_eq!(remote["rev"], 520);
+    assert_eq!(manifest_paths(&remote).len(), 520);
+
+    // Second sync is idempotent and creates no further ops.
+    let out = vault_ok(&vault, &["sync"]);
+    assert!(out.contains("pushed 0 ops"), "{out}");
+    assert!(out.contains("pulled 0 files"), "{out}");
+    let remote_again = manifest(&server.url, &token, "main");
+    assert_eq!(remote_again["rev"], 520);
+}

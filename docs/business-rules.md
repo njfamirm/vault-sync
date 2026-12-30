@@ -51,3 +51,7 @@
 29. Plugin sync state (base files, outbox, cursor) and token live in local plugin data (`data.json`); the plugin's own folder `.obsidian/plugins/vault-sync/` is excluded from scanning. Also excluded: `.vault-sync/`, `.trash/`, `.git/`, `.DS_Store`, `.obsidian/workspace.json`, `.obsidian/workspace-mobile.json`; `.obsidian/app.json` syncs normally.
 30. Plugin sync mirrors CLI semantics: HEAD-before-PUT, outbox ops immutable with unique `client_op_id`, push conflicts dropped and resolved by the next WASM reconcile round (conflict copy), atomic writes staged under `.vault-sync/tmp/`, remote delete → `.trash/<timestamp>[-n]/...`, push conflicts/offline never silent-overwrite. Pull-only mode never enqueues.
 31. Server sends permissive CORS (`Access-Control-Allow-Origin: *`, preflight `204`, methods GET/POST/PUT/HEAD/DELETE/OPTIONS, headers incl. `Authorization`, `Content-Type`, `MCP-Protocol-Version`) on all responses; safe because authentication is Bearer-header-only with no cookies/ambient credentials.
+
+## Batch limits
+
+32. The hub accepts at most `MAX_OPS_PER_BATCH = 500` ops per `POST /ops`. Clients (CLI `push_outbox` and plugin `pushOutbox`) must chunk outbox pushes to that limit, processing each batch's results (ok/conflict/error) and keeping unprocessed ops on failure. `maxOpsPerBatch` is exported from WASM so the plugin uses the same constant.

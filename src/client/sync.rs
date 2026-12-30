@@ -11,7 +11,9 @@ use crate::client::store::{
 };
 use crate::clock::unix_now;
 use crate::core::hash::hash_bytes;
-use crate::core::model::{FileMeta, Manifest, OpInput, OpKind, OpResult, RemoteState};
+use crate::core::model::{
+    FileMeta, MAX_OPS_PER_BATCH, Manifest, OpInput, OpKind, OpResult, RemoteState,
+};
 use crate::core::reconcile::{
     Download, LocalMove, ReconcileCtx, SyncMode, conflict_copy_path, reconcile, reconcile_offline,
 };
@@ -250,62 +252,75 @@ fn push_outbox(
         }
     }
 
-    let inputs: Vec<OpInput> = state.outbox.iter().map(PendingOp::to_input).collect();
-    let response = match api.push_ops(&inputs) {
-        Ok(response) => response,
-        Err(err) if err.is_offline() => return Ok(PushOutcome::Offline),
-        Err(err) => return Err(err.into()),
-    };
-
-    let mut ops_by_id: BTreeMap<String, PendingOp> = state
-        .outbox
-        .drain(..)
-        .map(|op| (op.client_op_id.clone(), op))
-        .collect();
+    // Push the outbox in server-safe batches (initial sync can easily exceed the
+    // per-request ops limit). Each batch is drained on a stack buffer; on any
+    // error/offline path the unprocessed remainder is restored before returning.
+    let mut pending = std::mem::take(&mut state.outbox);
     let mut remaining: Vec<PendingOp> = Vec::new();
     let mut offline = false;
 
-    for result in response.results {
-        let client_op_id = result.client_op_id().to_string();
-        let Some(op) = ops_by_id.remove(&client_op_id) else {
-            continue;
-        };
-        match result {
-            OpResult::Ok { rev, .. } => {
-                apply_op_success(state, &op, rev);
-                report.pushed_ops += 1;
+    while !pending.is_empty() && !offline {
+        let chunk_size = pending.len().min(MAX_OPS_PER_BATCH);
+        let chunk: Vec<PendingOp> = pending.drain(..chunk_size).collect();
+        let inputs: Vec<OpInput> = chunk.iter().map(PendingOp::to_input).collect();
+        let response = match api.push_ops(&inputs) {
+            Ok(response) => response,
+            Err(err) if err.is_offline() => {
+                remaining.extend(chunk);
+                offline = true;
+                break;
             }
-            OpResult::Conflict { remote, .. } => {
-                if offline {
-                    remaining.push(op);
-                    continue;
+            Err(err) => return Err(err.into()),
+        };
+
+        let mut ops_by_id: BTreeMap<String, PendingOp> = chunk
+            .into_iter()
+            .map(|op| (op.client_op_id.clone(), op))
+            .collect();
+        for result in response.results {
+            let client_op_id = result.client_op_id().to_string();
+            let Some(op) = ops_by_id.remove(&client_op_id) else {
+                continue;
+            };
+            match result {
+                OpResult::Ok { rev, .. } => {
+                    apply_op_success(state, &op, rev);
+                    report.pushed_ops += 1;
                 }
-                let manifest = match api.manifest() {
-                    Ok(manifest) => manifest,
-                    Err(err) if err.is_offline() => {
+                OpResult::Conflict { remote, .. } => {
+                    if offline {
                         remaining.push(op);
-                        offline = true;
                         continue;
                     }
-                    Err(err) => return Err(err.into()),
-                };
-                let push_ctx = PushContext { api, config };
-                match resolve_conflict(root, &push_ctx, state, &op, &remote, &manifest, report) {
-                    Ok(()) => {}
-                    Err(ResolveError::Offline) => {
-                        remaining.push(op);
-                        offline = true;
+                    let manifest = match api.manifest() {
+                        Ok(manifest) => manifest,
+                        Err(err) if err.is_offline() => {
+                            remaining.push(op);
+                            offline = true;
+                            continue;
+                        }
+                        Err(err) => return Err(err.into()),
+                    };
+                    let push_ctx = PushContext { api, config };
+                    match resolve_conflict(root, &push_ctx, state, &op, &remote, &manifest, report)
+                    {
+                        Ok(()) => {}
+                        Err(ResolveError::Offline) => {
+                            remaining.push(op);
+                            offline = true;
+                        }
+                        Err(ResolveError::Fatal(err)) => return Err(err),
                     }
-                    Err(ResolveError::Fatal(err)) => return Err(err),
+                }
+                OpResult::Error { message, .. } => {
+                    report.errors.push(format!("{}: {message}", op.path));
+                    remaining.push(op);
                 }
             }
-            OpResult::Error { message, .. } => {
-                report.errors.push(format!("{}: {message}", op.path));
-                remaining.push(op);
-            }
         }
+        remaining.extend(ops_by_id.into_values());
     }
-    remaining.extend(ops_by_id.into_values());
+    remaining.extend(pending);
     state.outbox = remaining;
     if offline {
         Ok(PushOutcome::Offline)

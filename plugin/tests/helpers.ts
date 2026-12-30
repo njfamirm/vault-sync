@@ -136,6 +136,7 @@ export class MockHub {
   readonly tombstones = new Map<string, number>();
   readonly blobs = new Map<string, Uint8Array>();
   readonly ops: HubOpRecord[] = [];
+  readonly opsBatchSizes: number[] = [];
   readonly idempotency = new Map<string, { seq: number; rev: number }>();
   readonly putCounts = new Map<string, number>();
   readonly headCounts = new Map<string, number>();
@@ -183,6 +184,17 @@ export class MockHub {
       const request = JSON.parse(
         typeof raw === "string" ? raw : new TextDecoder().decode(bodyBytes(raw)),
       ) as { ops: HubOpInput[] };
+      if (
+        !Array.isArray(request.ops) ||
+        request.ops.length === 0 ||
+        request.ops.length > 500
+      ) {
+        return jsonResponse(
+          { error: "invalid_batch", message: "at most 500 ops per batch" },
+          400,
+        );
+      }
+      this.opsBatchSizes.push(request.ops.length);
       const results: Array<Record<string, unknown>> = [];
       for (const op of request.ops) {
         const existing = this.idempotency.get(op.client_op_id);
