@@ -76,3 +76,8 @@ MVP phase 1 is implemented, verified locally (`fmt`, `clippy -D warnings`, `test
 
 - Read `AGENTS.md` and `business-rules.md` before touching sync code; invariants there are test-locked.
 - Do not introduce client-clock-based merge decisions or silent overwrites.
+
+
+## Local real-vault copy test finding (`fix/outbox-batch-chunking`)
+
+- Real vault copy (~598 files) initial sync against a local hub failed with `400 invalid_batch: at most 500 ops per batch` because CLI `push_outbox` sent all 598 outbox ops in one request. Root-cause fix in `fix/outbox-batch-chunking`: shared `core::model::MAX_OPS_PER_BATCH` (500) + chunked outbox push in CLI and plugin (plugin reads `maxOpsPerBatch` from WASM), batching results processed per chunk, unprocessed ops preserved on error/offline; 520-file regression tests in `tests/e2e.rs` and plugin `tests/sync.test.ts`. PR pending merge/deploy.

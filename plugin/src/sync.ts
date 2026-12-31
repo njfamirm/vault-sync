@@ -21,6 +21,7 @@ import {
   hashBytes,
   isIgnoredComponent,
   isReservedPath,
+  maxOpsPerBatch,
   normalizeRelPath,
   reconcile,
   reconcileOffline,
@@ -209,51 +210,64 @@ async function pushOutbox(deps: SyncDeps, report: SyncReport): Promise<void> {
       await deps.api.putBlob(op.blob_hash, bytes);
     }
   }
-  const inputs: OpInput[] = state.outbox.map((op) => {
-    const input: OpInput = {
-      client_op_id: op.client_op_id,
-      kind: op.kind,
-      path: op.path,
-      base_rev: op.base_rev,
-    };
-    if (op.blob_hash) {
-      input.blob_hash = op.blob_hash;
-    }
-    return input;
-  });
-  const response = await deps.api.pushOps(inputs);
-
-  const byId = new Map<string, PendingOp>();
-  for (const op of state.outbox) {
-    byId.set(op.client_op_id, op);
-  }
+  // Push in server-safe batches (initial sync can exceed the per-request ops
+  // limit). Keep unprocessed ops in the outbox on any failure/offline error.
+  const pending = state.outbox;
+  const batchSize = Math.max(1, maxOpsPerBatch());
   const remaining: PendingOp[] = [];
-  for (const result of response.results) {
-    const op = byId.get(result.client_op_id);
-    if (!op) {
-      continue;
+  for (let offset = 0; offset < pending.length; offset += batchSize) {
+    const chunk = pending.slice(offset, offset + batchSize);
+    const inputs: OpInput[] = chunk.map((op) => {
+      const input: OpInput = {
+        client_op_id: op.client_op_id,
+        kind: op.kind,
+        path: op.path,
+        base_rev: op.base_rev,
+      };
+      if (op.blob_hash) {
+        input.blob_hash = op.blob_hash;
+      }
+      return input;
+    });
+    let response;
+    try {
+      response = await deps.api.pushOps(inputs);
+    } catch (err) {
+      state.outbox = [...remaining, ...pending.slice(offset)];
+      throw err;
     }
-    byId.delete(result.client_op_id);
-    if (result.status === "ok") {
-      state.files = applyOpSuccess(
-        state.files,
-        op.kind,
-        op.path,
-        op.blob_hash ?? null,
-        op.size ?? null,
-        result.rev,
-      );
-      report.pushedOps += 1;
-    } else if (result.status === "conflict") {
-      // Drop the rejected op; the next reconcile round sees the fresh
-      // manifest and resolves it via the shared core (conflict copy etc.).
-    } else {
-      report.errors.push(`${op.path}: ${result.message}`);
+
+    const byId = new Map<string, PendingOp>();
+    for (const op of chunk) {
+      byId.set(op.client_op_id, op);
+    }
+    for (const result of response.results) {
+      const op = byId.get(result.client_op_id);
+      if (!op) {
+        continue;
+      }
+      byId.delete(result.client_op_id);
+      if (result.status === "ok") {
+        state.files = applyOpSuccess(
+          state.files,
+          op.kind,
+          op.path,
+          op.blob_hash ?? null,
+          op.size ?? null,
+          result.rev,
+        );
+        report.pushedOps += 1;
+      } else if (result.status === "conflict") {
+        // Drop the rejected op; the next reconcile round sees the fresh
+        // manifest and resolves it via the shared core (conflict copy etc.).
+      } else {
+        report.errors.push(`${op.path}: ${result.message}`);
+        remaining.push(op);
+      }
+    }
+    for (const op of byId.values()) {
       remaining.push(op);
     }
-  }
-  for (const op of byId.values()) {
-    remaining.push(op);
   }
   state.outbox = remaining;
 }

@@ -21,7 +21,7 @@ use crate::server::blobs::BlobStore;
 use crate::server::db::{AuthError, AuthInfo, Database, DbError};
 use crate::server::mcp::InternalBackend;
 
-pub const DEFAULT_MAX_OPS_PER_BATCH: usize = 500;
+pub const DEFAULT_MAX_OPS_PER_BATCH: usize = crate::core::model::MAX_OPS_PER_BATCH;
 pub const DEFAULT_MAX_BLOB_BYTES: usize = 64 * 1024 * 1024;
 const OPS_BODY_LIMIT: usize = 2 * 1024 * 1024;
 
