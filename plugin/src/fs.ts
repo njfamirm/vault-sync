@@ -106,6 +106,21 @@ export class ObsidianVaultFs implements VaultFs {
     try {
       await this.vault.adapter.rename(tmp, path);
     } catch (err) {
+      // Some mobile adapters refuse to rename over an existing destination
+      // ("destination exists"). Replace the target explicitly and retry once.
+      let retried = false;
+      try {
+        if (await this.vault.adapter.exists(path)) {
+          await this.vault.adapter.remove(path);
+          await this.vault.adapter.rename(tmp, path);
+          retried = true;
+        }
+      } catch (retryErr) {
+        err = retryErr;
+      }
+      if (retried) {
+        return;
+      }
       try {
         await this.vault.adapter.remove(tmp);
       } catch {

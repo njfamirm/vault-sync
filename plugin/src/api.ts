@@ -58,12 +58,28 @@ export class VaultApi {
   }
 
   private async send(url: string, init: RequestInit): Promise<Response> {
-    try {
-      return await this.fetchImpl(url, init);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      throw new ApiError(`network error: ${message}`, { offline: true });
+    const method = (init.method ?? "GET").toUpperCase();
+    // POST /ops is only safe to send once here (the server de-dupes by
+    // client_op_id, but a timed-out response could still arrive later).
+    const attempts = method === "POST" ? 1 : 3;
+    let lastErr: unknown;
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 15_000);
+      try {
+        return await this.fetchImpl(url, { ...init, signal: controller.signal });
+      } catch (err) {
+        lastErr = err;
+        if (attempt < attempts) {
+          await new Promise((resolve) => setTimeout(resolve, 300 * attempt));
+        }
+      } finally {
+        clearTimeout(timer);
+      }
     }
+    const message =
+      lastErr instanceof Error ? lastErr.message : String(lastErr);
+    throw new ApiError(`network error: ${message}`, { offline: true });
   }
 
   private async readError(response: Response): Promise<ApiError> {

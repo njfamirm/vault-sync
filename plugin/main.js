@@ -636,12 +636,25 @@ var VaultApi = class {
     };
   }
   async send(url, init) {
-    try {
-      return await this.fetchImpl(url, init);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      throw new ApiError(`network error: ${message}`, { offline: true });
+    const method = (init.method ?? "GET").toUpperCase();
+    const attempts = method === "POST" ? 1 : 3;
+    let lastErr;
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 15e3);
+      try {
+        return await this.fetchImpl(url, { ...init, signal: controller.signal });
+      } catch (err) {
+        lastErr = err;
+        if (attempt < attempts) {
+          await new Promise((resolve) => setTimeout(resolve, 300 * attempt));
+        }
+      } finally {
+        clearTimeout(timer);
+      }
     }
+    const message = lastErr instanceof Error ? lastErr.message : String(lastErr);
+    throw new ApiError(`network error: ${message}`, { offline: true });
   }
   async readError(response) {
     let code = "http_error";
@@ -820,6 +833,19 @@ var ObsidianVaultFs = class {
     try {
       await this.vault.adapter.rename(tmp, path);
     } catch (err) {
+      let retried = false;
+      try {
+        if (await this.vault.adapter.exists(path)) {
+          await this.vault.adapter.remove(path);
+          await this.vault.adapter.rename(tmp, path);
+          retried = true;
+        }
+      } catch (retryErr) {
+        err = retryErr;
+      }
+      if (retried) {
+        return;
+      }
       try {
         await this.vault.adapter.remove(tmp);
       } catch {
@@ -1059,19 +1085,34 @@ async function stashOutboxBlob(fs, hash, bytes) {
 }
 async function pushOutbox(deps, report) {
   const state = deps.state;
-  for (const op of state.outbox) {
-    if (!op.blob_hash) {
-      continue;
-    }
-    const bytes = await deps.fs.readBinary(outboxBlobPath(op.blob_hash));
+  const hashes = [
+    ...new Set(
+      state.outbox.map((op) => op.blob_hash).filter((hash) => typeof hash === "string")
+    )
+  ];
+  let nextHash = 0;
+  const uploadBlob = async (hash) => {
+    const bytes = await deps.fs.readBinary(outboxBlobPath(hash));
     const actual = hashBytes2(bytes);
-    if (actual !== op.blob_hash) {
-      throw new Error(`outbox blob ${op.blob_hash} is corrupt (actual ${actual})`);
+    if (actual !== hash) {
+      throw new Error(`outbox blob ${hash} is corrupt (actual ${actual})`);
     }
-    if (!await deps.api.headBlob(op.blob_hash)) {
-      await deps.api.putBlob(op.blob_hash, bytes);
+    if (!await deps.api.headBlob(hash)) {
+      await deps.api.putBlob(hash, bytes);
     }
-  }
+  };
+  const worker = async () => {
+    for (; ; ) {
+      const index = nextHash++;
+      if (index >= hashes.length) {
+        return;
+      }
+      await uploadBlob(hashes[index]);
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(6, hashes.length) }, () => worker())
+  );
   const pending = state.outbox;
   const batchSize = Math.max(1, maxOpsPerBatch2());
   const remaining = [];
@@ -1443,7 +1484,11 @@ var VaultSyncPlugin = class extends import_obsidian2.Plugin {
       ];
       const ignoredPaths = [
         ".obsidian/workspace.json",
-        ".obsidian/workspace-mobile.json"
+        ".obsidian/workspace-mobile.json",
+        ".obsidian/workspaces.json",
+        ".obsidian/graph.json",
+        ".obsidian/hotkeys.json",
+        ".obsidian/switcher.json"
       ];
       let report;
       this.applying = true;

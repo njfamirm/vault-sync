@@ -185,6 +185,20 @@ fn sync_dir_best_effort(dir: &Path) {
     let _ = dir;
 }
 
+/// Obsidian UI state files that belong to one device/install and must never
+/// be synced between devices (open tabs, saved workspaces, local view state).
+fn is_device_local_obsidian_path(rel: &str) -> bool {
+    matches!(
+        rel,
+        ".obsidian/workspace.json"
+            | ".obsidian/workspace-mobile.json"
+            | ".obsidian/workspaces.json"
+            | ".obsidian/graph.json"
+            | ".obsidian/hotkeys.json"
+            | ".obsidian/switcher.json"
+    )
+}
+
 /// Recursively hash regular files under `root` into a logical-path map.
 /// Symlinks, reserved/internal names, and non-regular files are skipped.
 pub fn scan_local(root: &Path) -> AppResult<BTreeMap<String, LocalFile>> {
@@ -231,6 +245,9 @@ pub fn scan_local(root: &Path) -> AppResult<BTreeMap<String, LocalFile>> {
                 .ok_or_else(|| AppError::msg("unsupported non-UTF-8 path"))?
                 .replace(std::path::MAIN_SEPARATOR, "/");
             let rel = normalize_rel_path(&rel_joined)?;
+            if is_device_local_obsidian_path(&rel) {
+                continue;
+            }
             if files.contains_key(&rel) {
                 return Err(AppError::msg(format!(
                     "two local files map to the same normalized path: {rel}"

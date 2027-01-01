@@ -197,19 +197,38 @@ async function stashOutboxBlob(
 
 async function pushOutbox(deps: SyncDeps, report: SyncReport): Promise<void> {
   const state = deps.state;
-  for (const op of state.outbox) {
-    if (!op.blob_hash) {
-      continue;
-    }
-    const bytes = await deps.fs.readBinary(outboxBlobPath(op.blob_hash));
+  // Upload each distinct blob once, with a small worker pool so one slow
+  // request does not serialize hundreds of blob checks/uploads.
+  const hashes = [
+    ...new Set(
+      state.outbox
+        .map((op) => op.blob_hash)
+        .filter((hash): hash is string => typeof hash === "string"),
+    ),
+  ];
+  let nextHash = 0;
+  const uploadBlob = async (hash: string): Promise<void> => {
+    const bytes = await deps.fs.readBinary(outboxBlobPath(hash));
     const actual = hashBytes(bytes);
-    if (actual !== op.blob_hash) {
-      throw new Error(`outbox blob ${op.blob_hash} is corrupt (actual ${actual})`);
+    if (actual !== hash) {
+      throw new Error(`outbox blob ${hash} is corrupt (actual ${actual})`);
     }
-    if (!(await deps.api.headBlob(op.blob_hash))) {
-      await deps.api.putBlob(op.blob_hash, bytes);
+    if (!(await deps.api.headBlob(hash))) {
+      await deps.api.putBlob(hash, bytes);
     }
-  }
+  };
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      const index = nextHash++;
+      if (index >= hashes.length) {
+        return;
+      }
+      await uploadBlob(hashes[index]);
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(6, hashes.length) }, () => worker()),
+  );
   // Push in server-safe batches (initial sync can exceed the per-request ops
   // limit). Keep unprocessed ops in the outbox on any failure/offline error.
   const pending = state.outbox;

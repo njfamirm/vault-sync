@@ -147,9 +147,15 @@ export default class VaultSyncPlugin extends Plugin {
         `${ownDir}/`,
         `.obsidian/plugins/${PLUGIN_ID}/`,
       ];
+      // Obsidian UI/config files that are device-local and must never be
+      // synced (otherwise one device's open tabs/workspace jump onto another).
       const ignoredPaths = [
         ".obsidian/workspace.json",
         ".obsidian/workspace-mobile.json",
+        ".obsidian/workspaces.json",
+        ".obsidian/graph.json",
+        ".obsidian/hotkeys.json",
+        ".obsidian/switcher.json",
       ];
       let report: SyncReport;
       this.applying = true;
