@@ -1,8 +1,8 @@
 # vault-sync sync hub + MCP HTTP service.
 # - Runs only inside Docker; no published ports and no Traefik labels.
-# - Joins the existing external `proxy` network with a Docker-only DNS alias
-#   `vault-sync.internal` (temporary alias until obsidian-mcp cutover; the
-#   existing `mcp.internal` alias stays on obsidian-mcp untouched).
+# - Joins the existing external `proxy` network with Docker-only DNS aliases
+#   `vault-sync.internal` and `mcp.internal` (the latter replaces the retired
+#   obsidian-mcp service for existing internal MCP clients).
 # - State (SQLite + content-addressed blobs) lives in the named volume
 #   `vault_data:/data`.
 # - Tokens come from the environment (GitHub Actions secrets on CI); nothing
@@ -28,6 +28,7 @@ services:
     networks:
       proxy:
         aliases:
+          - mcp.internal
           - vault-sync.internal
           - vault-sync
 
